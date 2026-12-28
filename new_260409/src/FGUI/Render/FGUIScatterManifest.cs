@@ -10,15 +10,12 @@ internal static class FGUIScatterManifest
     private const string ManifestResourceName = "ui/image/fgui/scatter/manifest";
     private const string MovieClipManifestResourceName = "ui/image/fgui/scatter/movieclip-manifest";
     private static readonly Dictionary<string, string> Mapping = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly Dictionary<string, string> MovieClipMapping = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly Dictionary<string, List<MovieClipFrameMap>> MovieClipFramesByClip = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly MovieClipFrameCache MovieClips = new(LoadMovieClipManifest);
     private static readonly HashSet<string> MissingLogged = new(StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> MovieClipMissingLogged = new(StringComparer.OrdinalIgnoreCase);
     private static readonly byte[] Utf8Bom = [0xEF, 0xBB, 0xBF];
-    private static bool _movieClipManifestUnavailableLogged;
     private static bool _loaded;
     private static bool _manifestAvailable;
-    private static bool _movieClipManifestAvailable;
 
     public static bool TryResolve(string? packageId, string? itemId, out string imagePath)
     {
@@ -28,7 +25,7 @@ internal static class FGUIScatterManifest
             return false;
         }
 
-        EnsureLoaded();
+        EnsureImageManifestLoaded();
         if (!_manifestAvailable)
         {
             return false;
@@ -62,70 +59,31 @@ internal static class FGUIScatterManifest
             return false;
         }
 
-        EnsureLoaded();
-        if (!_movieClipManifestAvailable)
+        bool found = MovieClips.TryResolve(packageId, clipItemId, frameIndex, Environment.TickCount64,
+            out imagePath, out int actualFrame);
+        if (found && actualFrame == frameIndex) return true;
+
+        var key = $"{packageId}::{clipItemId}::{frameIndex}::{found}";
+        if (MovieClipMissingLogged.Add(key))
         {
-            if (!TryReloadMovieClipManifest())
-            {
-                if (!_movieClipManifestUnavailableLogged)
-                {
-                    _movieClipManifestUnavailableLogged = true;
-                    Game.Logger.LogError("[FGUI][SCATTER][MOVIECLIP] manifest unavailable, cannot resolve movie clip frames");
-                }
-
-                return false;
-            }
-        }
-
-        var key = BuildMovieClipKey(packageId, clipItemId, frameIndex);
-        if (MovieClipMapping.TryGetValue(key, out var path))
-        {
-            imagePath = path;
-            return true;
-        }
-
-        // Runtime may have loaded before latest manifest sync; retry one hot reload on miss.
-        if (TryReloadMovieClipManifest() && MovieClipMapping.TryGetValue(key, out path))
-        {
-            imagePath = path;
-            Game.Logger.LogInformation(
-                "[FGUI][SCATTER][MOVIECLIP] resolved after manifest reload packageId={PackageId} clipItemId={ClipItemId} frameIndex={FrameIndex}",
-                packageId, clipItemId, frameIndex);
-            return true;
-        }
-
-        var clipKey = BuildMovieClipClipKey(packageId, clipItemId);
-        if (MovieClipFramesByClip.TryGetValue(clipKey, out var frames) && frames.Count > 0)
-        {
-            var fallbackSlot = frameIndex % frames.Count;
-            if (fallbackSlot < 0)
-            {
-                fallbackSlot += frames.Count;
-            }
-
-            var fallback = frames[fallbackSlot];
-            imagePath = fallback.ImagePath;
-            var fallbackKey = $"{key}::fallback";
-            if (MovieClipMissingLogged.Add(fallbackKey))
+            if (found)
             {
                 Game.Logger.LogWarning(
                     "[FGUI][SCATTER][MOVIECLIP] exact frame missing, fallback packageId={PackageId} clipItemId={ClipItemId} frameIndex={FrameIndex} fallbackFrame={FallbackFrame}",
-                    packageId, clipItemId, frameIndex, fallback.FrameIndex);
+                    packageId, clipItemId, frameIndex, actualFrame);
             }
-            return true;
+            else
+            {
+                Game.Logger.LogError(
+                    "[FGUI][SCATTER][MOVIECLIP] manifest missing mapping packageId={PackageId} clipItemId={ClipItemId} frameIndex={FrameIndex}",
+                    packageId, clipItemId, frameIndex);
+            }
         }
 
-        if (MovieClipMissingLogged.Add(key))
-        {
-            Game.Logger.LogError(
-                "[FGUI][SCATTER][MOVIECLIP] manifest missing mapping packageId={PackageId} clipItemId={ClipItemId} frameIndex={FrameIndex}",
-                packageId, clipItemId, frameIndex);
-        }
-
-        return false;
+        return found;
     }
 
-    private static void EnsureLoaded()
+    private static void EnsureImageManifestLoaded()
     {
         if (_loaded)
         {
@@ -134,7 +92,6 @@ internal static class FGUIScatterManifest
 
         _loaded = true;
         LoadImageManifest();
-        LoadMovieClipManifest();
     }
 
     private static void LoadImageManifest()
@@ -189,12 +146,11 @@ internal static class FGUIScatterManifest
         Game.Logger.LogInformation("[FGUI][SCATTER] manifest loaded entries={Count}", Mapping.Count);
     }
 
-    private static void LoadMovieClipManifest()
+    private static MovieClipScatterManifestFile? LoadMovieClipManifest()
     {
         var data = LoadManifestBytes(MovieClipManifestResourceName);
         if (data == null || data.Length == 0)
         {
-            _movieClipManifestAvailable = false;
             var checkedBytes = GameEntry.FGUIResourceLoader.DescribeCandidates(MovieClipManifestResourceName, ".bytes", 8);
             var checkedJson = GameEntry.FGUIResourceLoader.DescribeCandidates(MovieClipManifestResourceName, ".json", 8);
             Game.Logger.LogError(
@@ -204,7 +160,7 @@ internal static class FGUIScatterManifest
                 AppContext.BaseDirectory,
                 checkedBytes,
                 checkedJson);
-            return;
+            return null;
         }
 
         MovieClipScatterManifestFile? manifest;
@@ -219,65 +175,16 @@ internal static class FGUIScatterManifest
         catch (Exception ex)
         {
             Game.Logger.LogError(ex, "[FGUI][SCATTER][MOVIECLIP] manifest parse failed");
-            return;
+            return null;
         }
 
         if (manifest?.Entries == null || manifest.Entries.Count == 0)
         {
             Game.Logger.LogWarning("[FGUI][SCATTER][MOVIECLIP] manifest has no entries");
-            _movieClipManifestAvailable = false;
-            return;
+            return null;
         }
 
-        foreach (var entry in manifest.Entries)
-        {
-            var packageId = entry.PackageId?.Trim();
-            var clipItemId = entry.ClipItemId?.Trim();
-            if (string.IsNullOrWhiteSpace(packageId) ||
-                string.IsNullOrWhiteSpace(clipItemId) ||
-                string.IsNullOrWhiteSpace(entry.ImagePath) ||
-                entry.FrameIndex < 0)
-            {
-                continue;
-            }
-
-            var key = BuildMovieClipKey(packageId, clipItemId, entry.FrameIndex);
-            if (!MovieClipMapping.ContainsKey(key))
-            {
-                var normalizedPath = NormalizeImagePath(entry.ImagePath);
-                MovieClipMapping[key] = normalizedPath;
-
-                var clipKey = BuildMovieClipClipKey(packageId, clipItemId);
-                if (!MovieClipFramesByClip.TryGetValue(clipKey, out var list))
-                {
-                    list = [];
-                    MovieClipFramesByClip[clipKey] = list;
-                }
-
-                if (!list.Exists(x => x.FrameIndex == entry.FrameIndex))
-                {
-                    list.Add(new MovieClipFrameMap(entry.FrameIndex, normalizedPath));
-                }
-            }
-        }
-
-        foreach (var frames in MovieClipFramesByClip.Values)
-        {
-            frames.Sort(static (a, b) => a.FrameIndex.CompareTo(b.FrameIndex));
-        }
-
-        _movieClipManifestAvailable = true;
-        _movieClipManifestUnavailableLogged = false;
-        Game.Logger.LogInformation("[FGUI][SCATTER][MOVIECLIP] manifest loaded entries={Count}", MovieClipMapping.Count);
-    }
-
-    private static bool TryReloadMovieClipManifest()
-    {
-        MovieClipMapping.Clear();
-        MovieClipFramesByClip.Clear();
-        _movieClipManifestAvailable = false;
-        LoadMovieClipManifest();
-        return _movieClipManifestAvailable && MovieClipMapping.Count > 0;
+        return manifest;
     }
 
     private static byte[]? LoadManifestBytes(string resourceName)
@@ -321,17 +228,9 @@ internal static class FGUIScatterManifest
         return data;
     }
 
-    private static string NormalizeImagePath(string path) => path.Replace('\\', '/').TrimStart('/');
+    internal static string NormalizeImagePath(string path) => path.Replace('\\', '/').TrimStart('/');
 
     private static string BuildKey(string packageId, string itemId) => $"{packageId}::{itemId}";
-
-    private static string BuildMovieClipKey(string packageId, string clipItemId, int frameIndex) =>
-        $"{packageId.Trim()}::{clipItemId.Trim()}::{frameIndex}";
-
-    private static string BuildMovieClipClipKey(string packageId, string clipItemId) =>
-        $"{packageId.Trim()}::{clipItemId.Trim()}";
-
-    private readonly record struct MovieClipFrameMap(int FrameIndex, string ImagePath);
 }
 
 internal sealed class ScatterManifestFile

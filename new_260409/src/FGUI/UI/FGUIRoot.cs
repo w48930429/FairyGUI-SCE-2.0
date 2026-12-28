@@ -7,6 +7,12 @@ namespace FairyGUI;
 public class FGUIRoot : GComponent
 {
     private GComponent? _content;
+    internal GComponent? Content => _content;
+
+    internal void ForgetContent(GObject content)
+    {
+        if (ReferenceEquals(_content, content)) _content = null;
+    }
 
     internal void SetContent(GComponent content)
     {
@@ -37,6 +43,7 @@ public class FGUIRoot : GComponent
     public override void Dispose()
     {
         UIRuntime.UnregisterFullScreenRoot(this);
+        _content = null;
         base.Dispose();
     }
 }

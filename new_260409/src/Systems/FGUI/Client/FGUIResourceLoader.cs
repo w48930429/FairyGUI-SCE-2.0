@@ -6,9 +6,11 @@ public static class FGUIResourceLoader
     private const string PackageDescSuffix = "_fui.bytes";
     private static readonly Lazy<string[]> EmbeddedResources = new(() => typeof(FGUIResourceLoader).Assembly.GetManifestResourceNames());
 
+    private sealed record SearchRoots(string WorkingDirectory, string BaseDirectory, string[] Paths);
+    private static volatile SearchRoots? _searchRoots;
+
     private static readonly string[] SearchPrefixes =
     [
-        "",
         "ui/",
         "ui/image/",
         "ui/image/fgui/scatter/",
@@ -21,80 +23,43 @@ public static class FGUIResourceLoader
     {
         var normalizedName = NormalizePath(name);
         var normalizedExtension = extension ?? string.Empty;
-        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var inspected = new List<string>(16);
+        List<string>? sample = null;
         foreach (var candidate in EnumerateCandidates(normalizedName, normalizedExtension))
         {
-            if (!visited.Add(candidate))
+            if (File.Exists(candidate))
             {
-                continue;
+                try
+                {
+                    return File.ReadAllBytes(candidate);
+                }
+                catch (Exception ex)
+                {
+                    LogReadError(candidate, ex);
+                }
             }
 
-            inspected.Add(candidate);
-            if (!File.Exists(candidate))
-            {
-                continue;
-            }
-
-            try
-            {
-                var data = File.ReadAllBytes(candidate);
-                return data;
-            }
-            catch (Exception ex)
-            {
-                Game.Logger.LogWarning(ex, "[FGUI] Failed to read resource bytes: {Path}", candidate);
-            }
+            sample ??= new List<string>(12);
+            if (sample.Count < 12) sample.Add(candidate);
         }
 
         var embeddedData = LoadEmbeddedBytes(normalizedName, normalizedExtension);
-        if (embeddedData != null)
-        {
-            return embeddedData;
-        }
-
-        if (inspected.Count > 0)
-        {
-            var sampleList = new List<string>(Math.Min(inspected.Count, 12));
-            for (var i = 0; i < inspected.Count && i < 12; i++)
-            {
-                sampleList.Add(inspected[i]);
-            }
-
-            var sample = string.Join(" | ", sampleList);
-            Game.Logger.LogWarning(
-                "[FGUI] Resource not found: name={Name} ext={Ext} cwd={Cwd} appBase={AppBase} checked={Sample}",
-                normalizedName,
-                normalizedExtension,
-                Directory.GetCurrentDirectory(),
-                AppContext.BaseDirectory,
-                sample);
-        }
-
-        return null;
+        if (embeddedData == null && sample != null)
+            LogMissing(normalizedName, normalizedExtension, sample);
+        return embeddedData;
     }
+
+    private static void LogReadError(string path, Exception ex) =>
+        Game.Logger.LogWarning(ex, "[FGUI] Failed to read resource bytes: {Path}", path);
+
+    private static void LogMissing(string name, string extension, List<string> sample) =>
+        Game.Logger.LogWarning(
+            "[FGUI] Resource not found: name={Name} ext={Ext} cwd={Cwd} appBase={AppBase} checked={Sample}",
+            name, extension, Directory.GetCurrentDirectory(), AppContext.BaseDirectory, string.Join(" | ", sample));
 
     public static string DescribeCandidates(string name, string extension, int maxCount = 12)
     {
-        var normalizedName = NormalizePath(name);
-        var normalizedExtension = extension ?? string.Empty;
-        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var candidates = new List<string>(Math.Max(4, maxCount));
-        foreach (var candidate in EnumerateCandidates(normalizedName, normalizedExtension))
-        {
-            if (!visited.Add(candidate))
-            {
-                continue;
-            }
-
-            candidates.Add(candidate);
-            if (candidates.Count >= maxCount)
-            {
-                break;
-            }
-        }
-
-        return string.Join(" | ", candidates);
+        var candidates = EnumerateCandidates(NormalizePath(name), extension ?? string.Empty);
+        return string.Join(" | ", candidates.Take(maxCount));
     }
 
     public static string? ResolvePackagePath(string packagePath)
@@ -105,14 +70,8 @@ public static class FGUIResourceLoader
             return null;
         }
 
-        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var candidate in EnumerateCandidates(normalizedPackagePath + "_fui", ".bytes"))
+        foreach (var candidate in EnumerateCandidates(normalizedPackagePath, PackageDescSuffix))
         {
-            if (!visited.Add(candidate))
-            {
-                continue;
-            }
-
             if (!File.Exists(candidate))
             {
                 continue;
@@ -139,135 +98,54 @@ public static class FGUIResourceLoader
 
     private static IEnumerable<string> EnumerateCandidates(string normalizedName, string normalizedExtension)
     {
-        var results = new List<string>(64);
-        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var prefixedCandidates = new List<string>(SearchPrefixes.Length);
-        var seenPrefixed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // 命中直接路径时，不创建前缀列表，也不探测工作目录和祖先目录。
+        var direct = normalizedName + normalizedExtension;
+        yield return direct;
+        if (Path.IsPathRooted(direct)) yield break;
+
+        var relativePaths = new List<string>(SearchPrefixes.Length + 1) { direct };
         foreach (var prefix in SearchPrefixes)
         {
-            var candidate = BuildPath(prefix, normalizedName, normalizedExtension);
-            if (seenPrefixed.Add(candidate))
-            {
-                prefixedCandidates.Add(candidate);
-            }
+            if (normalizedName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+            var candidate = prefix + direct;
+            yield return candidate;
+            relativePaths.Add(candidate);
         }
 
-        if (Path.IsPathRooted(normalizedName))
-        {
-            var rooted = normalizedName + normalizedExtension;
-            if (visited.Add(rooted))
-            {
-                results.Add(rooted);
-            }
-        }
-
-        foreach (var candidate in prefixedCandidates)
-        {
-            if (visited.Add(candidate))
-            {
-                results.Add(candidate);
-            }
-        }
-
-        foreach (var root in EnumerateSearchRoots())
-        {
-            foreach (var candidate in prefixedCandidates)
-            {
-                if (Path.IsPathRooted(candidate))
-                {
-                    continue;
-                }
-
-                var relativePath = candidate.Replace('/', Path.DirectorySeparatorChar);
-                var combined = Path.Combine(root, relativePath);
-                if (visited.Add(combined))
-                {
-                    results.Add(combined);
-                }
-            }
-        }
-
-        return results;
+        for (int i = 0; i < relativePaths.Count; i++)
+            relativePaths[i] = relativePaths[i].Replace('/', Path.DirectorySeparatorChar);
+        foreach (var root in GetSearchRoots())
+            foreach (var path in relativePaths)
+                yield return Path.Combine(root, path);
     }
 
-    private static IEnumerable<string> EnumerateProjectRootHints(string searchRoot)
+    private static string[] GetSearchRoots()
     {
-        // Disabled for compatibility with stripped runtimes.
-        return Array.Empty<string>();
-    }
+        // 仅缓存目录前缀；文件仍按优先级实时检查，支持重新发布、删除和切换工作目录。
+        var cwd = Directory.GetCurrentDirectory();
+        var appBase = AppContext.BaseDirectory;
+        var cached = _searchRoots;
+        if (cached != null && cached.WorkingDirectory == cwd && cached.BaseDirectory == appBase)
+            return cached.Paths;
 
-    private static string[] SafeGetDirectories(string root)
-    {
-        try
-        {
-            return Directory.GetDirectories(root);
-        }
-        catch
-        {
-            return Array.Empty<string>();
-        }
-    }
-
-    private static IEnumerable<string> EnumerateSearchRoots()
-    {
         var roots = new List<string>(16);
-        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var startPoints = new[]
+        foreach (var start in new[] { cwd, appBase })
         {
-            Directory.GetCurrentDirectory(),
-            AppContext.BaseDirectory,
-        };
-
-        foreach (var start in startPoints)
-        {
-            if (string.IsNullOrWhiteSpace(start))
+            if (string.IsNullOrWhiteSpace(start)) continue;
+            var current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(start));
+            for (int i = 0; i < 8; i++)
             {
-                continue;
-            }
-
-            var current = Path.GetFullPath(start);
-            for (var i = 0; i < 8 && !string.IsNullOrEmpty(current); i++)
-            {
-                if (visited.Add(current))
-                {
+                if (!roots.Contains(current, StringComparer.OrdinalIgnoreCase))
                     roots.Add(current);
-                }
-
                 var parent = Directory.GetParent(current);
-                if (parent == null)
-                {
-                    break;
-                }
-
+                if (parent == null) break;
                 current = parent.FullName;
             }
-
-            foreach (var hint in EnumerateProjectRootHints(start))
-            {
-                if (visited.Add(hint))
-                {
-                    roots.Add(hint);
-                }
-            }
         }
 
-        return roots;
-    }
-
-    private static string BuildPath(string prefix, string name, string extension)
-    {
-        var normalizedPrefix = NormalizePath(prefix);
-        if (string.IsNullOrEmpty(normalizedPrefix))
-        {
-            return name + extension;
-        }
-
-        if (name.StartsWith(normalizedPrefix, StringComparison.OrdinalIgnoreCase))
-        {
-            return name + extension;
-        }
-
-        return $"{normalizedPrefix}{name}{extension}";
+        var snapshot = new SearchRoots(cwd, appBase, roots.ToArray());
+        _searchRoots = snapshot;
+        return snapshot.Paths;
     }
 
     private static string NormalizePath(string path)
@@ -288,36 +166,43 @@ public static class FGUIResourceLoader
             return null;
         }
 
-        var dotKey = relativeKey.Replace('/', '.');
-        var fileKey = Path.GetFileName(relativeKey);
-        foreach (var resourceName in EmbeddedResources.Value)
+        var resourceName = FindEmbeddedResource(relativeKey, EmbeddedResources.Value);
+        if (resourceName == null) return null;
+        try
         {
-            if (!resourceName.EndsWith(dotKey, StringComparison.OrdinalIgnoreCase) &&
-                !resourceName.EndsWith(relativeKey, StringComparison.OrdinalIgnoreCase) &&
-                !resourceName.EndsWith(fileKey, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            try
-            {
-                using var stream = typeof(FGUIResourceLoader).Assembly.GetManifestResourceStream(resourceName);
-                if (stream == null)
-                {
-                    continue;
-                }
-
-                using var memoryStream = new MemoryStream();
-                stream.CopyTo(memoryStream);
-                return memoryStream.ToArray();
-            }
-            catch (Exception ex)
-            {
-                Game.Logger.LogWarning(ex, "[FGUI] Failed to read embedded resource: {ResourceName}", resourceName);
-                return null;
-            }
+            using var stream = typeof(FGUIResourceLoader).Assembly.GetManifestResourceStream(resourceName);
+            if (stream == null) return null;
+            var bytes = new byte[checked((int)stream.Length)];
+            stream.ReadExactly(bytes);
+            return bytes;
         }
+        catch (Exception ex)
+        {
+            LogReadError(resourceName, ex);
+            return null;
+        }
+    }
 
+    internal static string? FindEmbeddedResource(string relativeKey, string[] resources)
+    {
+        // 先匹配完整路径，再按目录段逐级回退。manifest.bytes 不能匹配 movieclip-manifest.bytes。
+        var dotKey = relativeKey.Replace('/', '.');
+        int start = 0;
+        while (start < relativeKey.Length)
+        {
+            foreach (var name in resources)
+            {
+                int offset = name.Length - (relativeKey.Length - start);
+                if (offset < 0 || (offset > 0 && name[offset - 1] is not ('.' or '/'))) continue;
+                var suffix = name.AsSpan(offset);
+                if (suffix.Equals(dotKey.AsSpan(start), StringComparison.OrdinalIgnoreCase) ||
+                    suffix.Equals(relativeKey.AsSpan(start), StringComparison.OrdinalIgnoreCase))
+                    return name;
+            }
+            int slash = relativeKey.IndexOf('/', start);
+            if (slash < 0) break;
+            start = slash + 1;
+        }
         return null;
     }
 }

@@ -14,7 +14,7 @@ public class SCERenderContext
     private const float DefaultScrollBarSize = 8f;
     private const float ScrollDirectionThreshold = 6f;
     private readonly Dictionary<object, ScrollDragState> _scrollDragStates = new();
-    private readonly Dictionary<object, object> _nativeParentOfChild = new();
+    private readonly NativeHierarchy _hierarchy = new();
     private readonly HashSet<object> _boundButtonNative = [];
     private readonly HashSet<object> _boundButtonRelayNative = [];
     private readonly HashSet<object> _boundGenericClickNative = [];
@@ -31,8 +31,6 @@ public class SCERenderContext
     private readonly HashSet<object> _syncingScrollableFromNative = [];
     private readonly HashSet<GMovieClip> _activeMovieClips = [];
     private readonly Dictionary<GMovieClip, string> _movieClipFramePathCache = new();
-    private readonly HashSet<string> _movieClipMissingFrameLogged = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _scatterNoSpriteLogged = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, RenderPerfStat> _renderPerfStats = new(StringComparer.Ordinal);
     private readonly HashSet<string> _perfProbeLogged = new(StringComparer.Ordinal);
     private const bool EnablePerfDiag = false;
@@ -264,16 +262,6 @@ public class SCERenderContext
             return;
         }
 
-        if (packageItem.Sprite == null)
-        {
-            var packageId = packageItem.Owner?.Id ?? string.Empty;
-            var mappingKey = $"{packageId}:{packageItem.Id}";
-            if (_scatterNoSpriteLogged.Add(mappingKey))
-            {
-                System.GC.KeepAlive(0);
-            }
-        }
-
         if (packageItem.Scale9Grid.HasValue)
         {
             var grid = packageItem.Scale9Grid.Value;
@@ -308,15 +296,6 @@ public class SCERenderContext
 
         if (!TryResolveMovieClipFrameImagePath(movieClip, out var imagePath) || string.IsNullOrWhiteSpace(imagePath))
         {
-            var packageId = packageItem.Owner?.Id ?? "<null>";
-            var clipItemId = packageItem.Id ?? "<null>";
-            var frameIndex = movieClip.Frame;
-            var missingKey = $"{packageId}::{clipItemId}::{frameIndex}";
-            if (_movieClipMissingFrameLogged.Add(missingKey))
-            {
-                System.GC.KeepAlive(0);
-            }
-
             // Keep the last valid frame to avoid hard-stop when one frame mapping is missing.
             if (_movieClipFramePathCache.TryGetValue(movieClip, out var cachedFallback) &&
                 !string.IsNullOrWhiteSpace(cachedFallback))
@@ -369,13 +348,7 @@ public class SCERenderContext
             return true;
         }
 
-        if (TryBuildScatterFallbackPath(item, out imagePath))
-        {
-            System.GC.KeepAlive(0);
-            return true;
-        }
-
-        return false;
+        return TryBuildScatterFallbackPath(item, out imagePath);
     }
 
     private static bool TryBuildScatterFallbackPath(PackageItem item, out string imagePath)
@@ -422,12 +395,6 @@ public class SCERenderContext
             var ch = chars[i];
             if (char.IsLetterOrDigit(ch) || ch == '_' || ch == '-' || ch == '.')
             {
-                continue;
-            }
-
-            if (Path.GetInvalidFileNameChars().Contains(ch) || char.IsWhiteSpace(ch) || ch == '/')
-            {
-                chars[i] = '_';
                 continue;
             }
 
@@ -513,20 +480,7 @@ public class SCERenderContext
         // }
         // // ---- end BMFont atlas test ----
 
-        _adapter.SetText(native, text.Text ?? "");
-        _adapter.SetTextColor(native, text.Color);
-        
-        // 字体大小也需要缩放
-        float scaleFactor = UIRuntime.ContentScaleFactor;
-        int scaledFontSize = (int)(text.FontSize * scaleFactor);
-        _adapter.SetFontSize(native, scaledFontSize);
-        
-        _adapter.SetBold(native, text.Bold);
-        _adapter.SetItalic(native, text.Italic);
-        var hAlign = text.Align switch { AlignType.Left => TextAlign.Left, AlignType.Center => TextAlign.Center, AlignType.Right => TextAlign.Right, _ => TextAlign.Left };
-        _adapter.SetTextAlign(native, hAlign);
-        var vAlign = text.VerticalAlign switch { VertAlignType.Top => TextVerticalAlign.Top, VertAlignType.Middle => TextVerticalAlign.Middle, VertAlignType.Bottom => TextVerticalAlign.Bottom, _ => TextVerticalAlign.Top };
-        _adapter.SetTextVerticalAlign(native, vAlign);
+        text.ApplyNativeText();
     }
 
     private static bool IsBmFontAtlasTestTarget(GTextField text)
@@ -886,7 +840,7 @@ public class SCERenderContext
 
         ApplyComponentMask(component, native);
         var renderEnd = EnablePerfDiag ? Stopwatch.GetTimestamp() : 0L;
-        SyncNativeChildOrder(component, native);
+        SyncNativeChildOrder(component);
         var syncEnd = EnablePerfDiag ? Stopwatch.GetTimestamp() : 0L;
         if (EnablePerfDiag)
         {
@@ -920,6 +874,7 @@ public class SCERenderContext
         {
             var scrollPane = component.ScrollPane;
             scrollPane.SetViewSize(component.Width, component.Height);
+            if (component is GList virtualList) virtualList.SyncVirtualExtent();
             component.EnsureBoundsCorrect();
 
             var horizontal = ResolveNativeHorizontal(scrollPane);
@@ -961,7 +916,11 @@ public class SCERenderContext
                         : pane.ScrollType == ScrollType.Horizontal;
 
                     var currentPercent = isHorizontalAxis ? pane.PercentX : pane.PercentY;
-                    if (MathF.Abs(value - currentPercent) < 0.003f)
+                    // 长列表上固定的百分比死区会吞掉整次滚轮输入，最多忽略半个逻辑像素。
+                    var overflow = isHorizontalAxis
+                        ? pane.ContentWidth - pane.ViewWidth
+                        : pane.ContentHeight - pane.ViewHeight;
+                    if (MathF.Abs(value - currentPercent) < MathF.Min(0.003f, 0.5f / MathF.Max(1f, overflow)))
                     {
                         return;
                     }
@@ -1043,6 +1002,8 @@ public class SCERenderContext
                         }
 
                         drag.Decided = true;
+                        // ScrollDragState 是值类型；后续移动和松手必须复用首次选定的面板。
+                        _scrollDragStates[native] = drag;
                         drag.ActivePane.OnTouchBegin(drag.StartX, drag.StartY);
                     }
 
@@ -1128,7 +1089,7 @@ public class SCERenderContext
 
             if (syncOrder && parent.NativeObject != null)
             {
-                SyncNativeChildOrder(parent, parent.NativeObject);
+                SyncNativeChildOrder(parent);
             }
 
             return;
@@ -1143,20 +1104,20 @@ public class SCERenderContext
         if (parent.NativeObject != null) 
         {
             var parentNative = parent.NativeObject;
-            var isAlreadyAttachedToParent =
-                _nativeParentOfChild.TryGetValue(childNative, out var attachedParent) &&
-                ReferenceEquals(attachedParent, parentNative);
+            var attachedParent = _hierarchy.ParentOf(childNative);
+            var isAlreadyAttachedToParent = ReferenceEquals(attachedParent, parentNative);
 
             if (attachedParent != null && !ReferenceEquals(attachedParent, parentNative))
             {
                 _adapter.RemoveChild(attachedParent, childNative);
+                _hierarchy.Detach(childNative);
             }
 
             // Keep native hierarchy order aligned with FairyGUI child index semantics.
             // SCE adapter only exposes append AddChild, so we replay children in order.
             if (syncOrder)
             {
-                SyncNativeChildOrder(parent, parentNative);
+                SyncNativeChildOrder(parent);
             }
             if (!isAlreadyAttachedToParent)
             {
@@ -1214,8 +1175,8 @@ public class SCERenderContext
                 return;
             }
 
+            // OnTouchMove 内部已通过 UpdateScrollPosition 同步到原生面板。
             pane.OnTouchMove(x, y);
-            SyncNativeScrollFromPane(parentNative, pane);
         });
 
         _adapter.OnPointerRelease(childNative, () =>
@@ -1233,34 +1194,7 @@ public class SCERenderContext
             }
 
             pane.OnTouchEnd();
-            SyncNativeScrollFromPane(parentNative, pane);
         });
-    }
-
-    private void SyncNativeScrollFromPane(object native, ScrollPane pane)
-    {
-        if (_syncingScrollableFromNative.Contains(native))
-        {
-            return;
-        }
-
-        var isHorizontal = _scrollableHorizontalByNative.TryGetValue(native, out var mappedHorizontal)
-            ? mappedHorizontal
-            : pane.ScrollType == ScrollType.Horizontal;
-        var percent = isHorizontal ? pane.PercentX : pane.PercentY;
-        var clampedPercent = float.IsNaN(percent) || float.IsInfinity(percent)
-            ? 0f
-            : Math.Clamp(percent, 0f, 1f);
-
-        _syncingScrollableToNative.Add(native);
-        try
-        {
-            _adapter!.SetScrollValue(native, clampedPercent);
-        }
-        finally
-        {
-            _syncingScrollableToNative.Remove(native);
-        }
     }
 
     private void ApplyComponentMask(GComponent component, object native)
@@ -1274,12 +1208,12 @@ public class SCERenderContext
         _adapter.SetMaskControl(native, maskNative, component.MaskInverted);
     }
 
-    private void SyncNativeChildOrder(GComponent parent, object parentNative)
+    internal void SyncNativeChildOrder(GComponent parent)
     {
-        if (_adapter == null)
-        {
-            return;
-        }
+        var parentNative = parent.NativeObject;
+        if (_adapter == null || parentNative == null) return;
+        // 批量添加时只在最外层 EndUpdate 遍历一次最终可见项。
+        if (parent is GList list && list.DeferChildOrderSync()) return;
 
         var perfStart = EnablePerfDiag ? Stopwatch.GetTimestamp() : 0L;
         var visualOrder = 0;
@@ -1423,7 +1357,8 @@ public class SCERenderContext
             return;
         }
 
-        if (_nativeParentOfChild.TryGetValue(childNative, out var attachedParent))
+        var attachedParent = _hierarchy.ParentOf(childNative);
+        if (attachedParent != null)
         {
             // Avoid expensive remove/add churn when child is already attached to this parent.
             // Sibling order is maintained through SetZIndex in SyncNativeChildOrder.
@@ -1436,7 +1371,7 @@ public class SCERenderContext
         }
 
         _adapter.AddChild(parentNative, childNative);
-        _nativeParentOfChild[childNative] = parentNative;
+        _hierarchy.Attach(parentNative, childNative);
     }
 
     public void Tick(float deltaSeconds)
@@ -1628,20 +1563,7 @@ public class SCERenderContext
         var isHorizontal = _scrollableHorizontalByNative.TryGetValue(native, out var mappedHorizontal)
             ? mappedHorizontal
             : pane.ScrollType == ScrollType.Horizontal;
-        var percent = isHorizontal ? pane.PercentX : pane.PercentY;
-        var clamped = float.IsNaN(percent) || float.IsInfinity(percent)
-            ? 0f
-            : Math.Clamp(percent, 0f, 1f);
-
-        _syncingScrollableToNative.Add(native);
-        try
-        {
-            _adapter.SetScrollValue(native, clamped);
-        }
-        finally
-        {
-            _syncingScrollableToNative.Remove(native);
-        }
+        SyncPaneToNative(native, pane, isHorizontal);
     }
     
     public void UpdateVisibility(GObject obj) { if (_adapter != null && obj.NativeObject != null) _adapter.SetVisible(obj.NativeObject, obj.Visible); }
@@ -1680,9 +1602,11 @@ public class SCERenderContext
         if (_adapter == null || obj.NativeObject == null) return;
         _touchCapturedNative.Remove(obj.NativeObject);
         _scrollableItemCapturedNative.Remove(obj.NativeObject);
+        if (_scrollDragStates.Remove(obj.NativeObject, out var drag))
+            drag.ActivePane?.CancelDragging();
         _adapter.ReleasePointer(obj.NativeObject);
         _adapter.RemoveFromParent(obj.NativeObject);
-        ClearNativeAttachmentTracking(obj.NativeObject, clearChildren: false);
+        _hierarchy.Detach(obj.NativeObject);
     }
 
     public void DisposeNative(GObject obj)
@@ -1709,40 +1633,12 @@ public class SCERenderContext
         _syncingScrollableToNative.Remove(native);
         _syncingScrollableFromNative.Remove(native);
         _scrollableItemCapturedNative.Remove(native);
+        if (_scrollDragStates.Remove(native, out var drag))
+            drag.ActivePane?.CancelDragging();
         _adapter.Dispose(native);
-        ClearNativeAttachmentTracking(native, clearChildren: true);
+        _hierarchy.Detach(native);
+        _hierarchy.DetachChildren(native);
         obj.NativeObject = null;
-    }
-
-    private void ClearNativeAttachmentTracking(object native, bool clearChildren)
-    {
-        _nativeParentOfChild.Remove(native);
-        if (!clearChildren || _nativeParentOfChild.Count == 0)
-        {
-            return;
-        }
-
-        List<object>? danglingChildren = null;
-        foreach (var pair in _nativeParentOfChild)
-        {
-            if (!ReferenceEquals(pair.Value, native))
-            {
-                continue;
-            }
-
-            danglingChildren ??= [];
-            danglingChildren.Add(pair.Key);
-        }
-
-        if (danglingChildren == null)
-        {
-            return;
-        }
-
-        foreach (var childNative in danglingChildren)
-        {
-            _nativeParentOfChild.Remove(childNative);
-        }
     }
 
     private static bool ResolveNativeHorizontal(ScrollPane pane)

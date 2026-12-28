@@ -35,6 +35,13 @@ public class GTextField : GObject
     protected PointF _shadowOffset;
     protected Dictionary<string, string>? _templateVars;
 
+    private readonly record struct NativeTextState(string Text, Color Color, int Size, string? Font,
+        bool Bold, bool Italic, Render.TextAlign Align, Render.TextVerticalAlign VerticalAlign);
+    private NativeTextState? _lastApplied;
+
+    internal void ResetNativeTextState() => _lastApplied = null;
+    internal void ApplyNativeText() => UpdateDisplay();
+
     public override string? Text { get => _text; set { _text = value ?? ""; UpdateDisplay(); } }
     public Dictionary<string, string>? TemplateVars
     {
@@ -80,7 +87,7 @@ public class GTextField : GObject
         int pos1 = 0, pos2 = 0;
         int pos3;
         string tag;
-        string value;
+        string? value;
         StringBuilder buffer = new StringBuilder();
 
         while ((pos2 = template.IndexOf('{', pos1)) != -1)
@@ -148,8 +155,6 @@ public class GTextField : GObject
         if (NativeObject == null)
         {
             Render.SCERenderContext.Instance.CreateNativeControl(this);
-            // 初始化显示属性
-            UpdateDisplay();
         }
     }
 
@@ -229,23 +234,7 @@ public class GTextField : GObject
             }
         }
 
-        // 设置文本内容
-        adapter.SetText(NativeObject, displayText);
-
-        // 设置文本颜色
-        adapter.SetTextColor(NativeObject, _color);
-
-        // 设置字体大小
-        adapter.SetFontSize(NativeObject, _fontSize);
-
-        // 设置字体（通过 FGUIFontMap 解析 FGUI 字体名→引擎 family）
         var resolvedFont = Utils.FGUIFontMap.Resolve(_font);
-        if (resolvedFont != null)
-            adapter.SetFontName(NativeObject, resolvedFont);
-
-        // 设置粗体和斜体
-        adapter.SetBold(NativeObject, _bold);
-        adapter.SetItalic(NativeObject, _italic);
 
         // 设置对齐方式
         var textAlign = _align switch
@@ -255,7 +244,6 @@ public class GTextField : GObject
             AlignType.Right => Render.TextAlign.Right,
             _ => Render.TextAlign.Left
         };
-        adapter.SetTextAlign(NativeObject, textAlign);
 
         // 设置垂直对齐
         var vertAlign = _verticalAlign switch
@@ -265,8 +253,27 @@ public class GTextField : GObject
             VertAlignType.Bottom => Render.TextVerticalAlign.Bottom,
             _ => Render.TextVerticalAlign.Top
         };
-        adapter.SetTextVerticalAlign(NativeObject, vertAlign);
+        // 比较解析后的显示值，模板刷新和富文本样式变化也能被识别。
+        var state = new NativeTextState(displayText, _color, (int)(_fontSize * UIRuntime.ContentScaleFactor),
+            resolvedFont, _bold, _italic, textAlign, vertAlign);
+        var old = _lastApplied;
+        if (this is GTextInput || old?.Text != state.Text) adapter.SetText(NativeObject, state.Text);
+        if (old?.Color != state.Color) adapter.SetTextColor(NativeObject, state.Color);
+        if (old?.Size != state.Size) adapter.SetFontSize(NativeObject, state.Size);
+        if (state.Font != null && old?.Font != state.Font) adapter.SetFontName(NativeObject, state.Font);
+        if (old?.Bold != state.Bold) adapter.SetBold(NativeObject, state.Bold);
+        if (old?.Italic != state.Italic) adapter.SetItalic(NativeObject, state.Italic);
+        if (old?.Align != state.Align) adapter.SetTextAlign(NativeObject, state.Align);
+        if (old?.VerticalAlign != state.VerticalAlign) adapter.SetTextVerticalAlign(NativeObject, state.VerticalAlign);
+        _lastApplied = state;
 
+        if ((_strokeColor.HasValue && !_warnedStroke) || (_shadowColor.HasValue && !_warnedShadow) ||
+            (_underline && !_warnedUnderline) || ((_leading != 0 || _letterSpacing != 0) && !_warnedLeading))
+            WarnUnsupportedStyles(displayText);
+    }
+
+    private void WarnUnsupportedStyles(string displayText)
+    {
         // 记录不支持的特性（每种警告只记录一次，避免日志冗余）
         if (_strokeColor.HasValue && !_warnedStroke)
         {
@@ -295,12 +302,6 @@ public class GTextField : GObject
             _warnedLeading = true;
         }
 
-        // TODO: 实现AutoSize逻辑
-        // 目前依赖SCE Label的自动尺寸功能
-        if (_autoSize != AutoSizeType.None)
-        {
-            Game.Logger.LogInformation($"[FGUI] TextField '{Name}' AutoSize={_autoSize} - relying on SCE Label auto-sizing");
-        }
     }
 }
 
@@ -377,24 +378,18 @@ public class GTextInput : GTextField
         {
             var adapter = Render.SCERenderContext.Instance.Adapter;
             NativeObject = adapter?.CreateInput();
-            if (NativeObject != null)
+            if (NativeObject == null) return;
+            adapter!.OnInputTextChanged(NativeObject, text =>
             {
-                adapter?.OnInputTextChanged(NativeObject, text =>
+                if (_text == text) return;
+                _text = text;
+                _onChanged?.Call(new EventContext
                 {
-                    if (_text == text)
-                    {
-                        return;
-                    }
-
-                    _text = text;
-                    _onChanged?.Call(new EventContext
-                    {
-                        Sender = this,
-                        Type = "onChanged",
-                        Data = text
-                    });
+                    Sender = this,
+                    Type = "onChanged",
+                    Data = text
                 });
-            }
+            });
             UpdateDisplay();
             UpdateInputDisplay();
         }

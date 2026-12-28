@@ -71,6 +71,7 @@ public class GObject : EventDispatcher
         set 
         { 
             _nativeObject = value;
+            if (this is GTextField text) text.ResetNativeTextState();
             // NativeObject创建后，如果Draggable为true但还没有启用拖拽，则启用
             if (value != null && _draggable && !_dragEnabled)
             {
@@ -655,11 +656,13 @@ public class GObject : EventDispatcher
     {
         if (Disposed) return;
         Disposed = true;
+        Relations?.Dispose();
         RemoveFromParent();
         RemoveAllEventListeners();
         for (int i = 0; i < 10; i++)
             _gears[i]?.Dispose();
         SCERenderContext.Instance.DisposeNative(this);
+        UIRuntime.UnregisterDisposedObject(this);
         Data = null;
     }
 }

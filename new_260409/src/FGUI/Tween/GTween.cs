@@ -97,6 +97,12 @@ public class TweenValue
     public float X, Y, Z, W;
     public double D;
 
+    internal void Reset()
+    {
+        X = Y = Z = W = 0;
+        D = 0;
+    }
+
     public PointF GetVec2() => new(X, Y);
     public void SetVec2(float x, float y) { X = x; Y = y; }
     public Color GetColor() => Color.FromArgb((int)(W * 255), (int)(X * 255), (int)(Y * 255), (int)(Z * 255));
@@ -135,6 +141,7 @@ public class GTweener
     public float Duration => _duration;
     public float Delay => _delay;
     public float NormalizedTime => _normalizedTime;
+    internal float ElapsedTime => _elapsedTime;
     public object? Target => _target;
     public bool Killed => _killed;
     public bool Paused { get => _paused; set => _paused = value; }
@@ -154,6 +161,11 @@ public class GTweener
 
     internal void Init()
     {
+        _startValue.Reset();
+        _endValue.Reset();
+        _value.Reset();
+        _deltaValue.Reset();
+        _valueSize = 0;
         _delay = 0;
         _duration = 0;
         _elapsedTime = 0;
@@ -163,13 +175,18 @@ public class GTweener
         _yoyo = false;
         _timeScale = 1;
         _snapping = false;
+        _started = false;
+        _killed = false;
+        _paused = false;
+    }
+
+    internal void ReleaseReferences()
+    {
+        // 回池时就释放 UI 和闭包，不等到下一次借出。
         _target = null;
         _onUpdate = null;
         _onComplete = null;
         _onStart = null;
-        _started = false;
-        _killed = false;
-        _paused = false;
     }
 
     internal void SetValueSize(int size) => _valueSize = size;
@@ -180,7 +197,8 @@ public class GTweener
         _killed = true;
         if (complete)
         {
-            _normalizedTime = 1;
+            _normalizedTime = _yoyo && _repeat > 0 && (_repeat & 1) != 0 ? 0 : 1;
+            UpdateValue();
             CallUpdateCallback();
         }
         _onComplete?.Invoke(this);
@@ -204,33 +222,30 @@ public class GTweener
         {
             _started = true;
             _onStart?.Invoke(this);
+            if (_killed) return true;
         }
 
-        float tt = _elapsedTime;
-        bool ended = false;
-        if (_repeat != 0)
-        {
-            int round = (int)(tt / _duration);
-            tt -= _duration * round;
-            if (_yoyo) tt = round % 2 == 1 ? _duration - tt : tt;
-            if (_repeat > 0 && round >= _repeat) { ended = true; tt = _duration; }
-        }
-        else if (tt >= _duration)
-        {
-            ended = true;
-            tt = _duration;
-        }
-
-        _normalizedTime = EaseManager.Evaluate(_easeType, tt, _duration);
+        _normalizedTime = Progress(_elapsedTime, _duration, _easeType, _repeat, _yoyo, out bool ended);
         UpdateValue();
         CallUpdateCallback();
 
-        if (ended)
-        {
-            _onComplete?.Invoke(this);
-            _killed = true;
-        }
+        // 与主动取消共用幂等入口，避免回调中 Kill 导致重复完成。
+        if (ended) Kill();
         return _killed;
+    }
+
+    internal static float Progress(float elapsed, float duration, EaseType ease, int repeat, bool yoyo, out bool ended)
+    {
+        // repeat 表示首次播放之后的附加次数；负数无限循环，零时长动作只执行一次。
+        ended = duration <= 0 || (repeat >= 0 && elapsed >= duration * (repeat + 1f));
+        if (ended) return yoyo && repeat > 0 && (repeat & 1) != 0 ? 0 : 1;
+        if (repeat != 0)
+        {
+            int cycle = (int)(elapsed / duration);
+            elapsed -= cycle * duration;
+            if (yoyo && (cycle & 1) != 0) elapsed = duration - elapsed;
+        }
+        return EaseManager.Evaluate(ease, elapsed, duration);
     }
 
     private void UpdateValue()
@@ -260,8 +275,6 @@ public static class GTween
     private static List<GTweener> _activeTweens = new();
     private static Stack<GTweener> _tweenPool = new();
     private static bool _inUpdate;
-    private static float _time;
-    private static float _lastTime;
 
     public static GTweener To(float startValue, float endValue, float duration)
     {
@@ -334,29 +347,45 @@ public static class GTween
 
     public static void Kill(object target, bool complete = false)
     {
-        foreach (var t in _activeTweens)
+        // 完成回调可追加新动画，只处理调用开始时已有的动画。
+        int count = _activeTweens.Count;
+        for (int i = 0; i < count; i++)
+        {
+            var t = _activeTweens[i];
             if (t.Target == target) t.Kill(complete);
+        }
     }
 
-    public static void KillAll() => _activeTweens.ForEach(t => t.Kill());
+    public static void KillAll()
+    {
+        int count = _activeTweens.Count;
+        for (int i = 0; i < count; i++)
+            _activeTweens[i].Kill();
+    }
 
     public static void Update(float deltaTime)
     {
-        _lastTime = _time;
-        _time += deltaTime;
+        if (_inUpdate || _activeTweens.Count == 0) return;
         _inUpdate = true;
-
-        for (int i = _activeTweens.Count - 1; i >= 0; i--)
+        try
         {
-            var tweener = _activeTweens[i];
-            if (tweener.Update(deltaTime))
-            {
-                _activeTweens.RemoveAt(i);
-                _tweenPool.Push(tweener);
-            }
-        }
+            // 保留倒序更新语义，回调中新建的缓动留到下一帧；结束后统一压紧列表。
+            bool recycle = false;
+            for (int i = _activeTweens.Count - 1; i >= 0; i--)
+                recycle |= _activeTweens[i].Update(deltaTime);
 
-        _inUpdate = false;
+            if (recycle) _activeTweens.RemoveAll(static tweener =>
+            {
+                if (!tweener.Killed) return false;
+                tweener.ReleaseReferences();
+                _tweenPool.Push(tweener);
+                return true;
+            });
+        }
+        finally
+        {
+            _inUpdate = false;
+        }
     }
 
     private static GTweener GetTweener()

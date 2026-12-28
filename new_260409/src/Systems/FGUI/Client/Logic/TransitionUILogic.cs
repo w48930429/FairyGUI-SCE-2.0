@@ -97,7 +97,7 @@ internal sealed partial class TransitionUILogic : FguiUILogicBase
         buttonGroup.Visible = false;
         AttachToHost(Root, target);
         FguiDriverUiUtil.CenterOnRoot(target);
-        target.GetTransition("t0")?.Play(() =>
+        target.GetTransition("t0")?.PlayPreview(() =>
         {
             buttonGroup.Visible = true;
             target.RemoveFromParent();

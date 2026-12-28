@@ -19,6 +19,7 @@
 		<AdditionalFiles Include="BannedSymbols.txt" Link="BannedSymbols.txt" />
 	</ItemGroup>
 	<ItemGroup Condition="'$(Configuration)' == 'Client-Debug' or '$(Configuration)' == 'Client-Release' or '$(Configuration)' == 'Client-Resource'">
+		<InternalsVisibleTo Include="FairyGUI.Tests" Condition="'$(Configuration)' == 'Client-Debug'" />
 		<!-- 将 FGUI 包描述文件嵌入程序集，避免运行目录差异导致 .bytes 无法读取 -->
 		<EmbeddedResource Include="..\ui\image\fgui\**\*.bytes" />
 	</ItemGroup>
@@ -301,6 +302,20 @@
             <HintPath>$(WasiCoreSDKPath)lib/shared/DotNext.dll</HintPath>
         </Reference>
     </ItemGroup>
+	<!-- AppBundle 不入库。首次构建或镜像缺件时只补散图与清单，不覆盖编辑器已发布的文件。 -->
+	<Target Name="RestoreFguiScatterMirror" AfterTargets="Build"
+	        Condition="'$(Configuration)' == 'Client-Debug' or '$(Configuration)' == 'Client-Release' or '$(Configuration)' == 'Client-Resource'">
+		<PropertyGroup>
+			<ScatterMirrorDir Condition="'$(ScatterMirrorDir)' == ''">$(MSBuildProjectDirectory)\..\ui\AppBundle\user_files\image\fgui\scatter</ScatterMirrorDir>
+		</PropertyGroup>
+		<ItemGroup>
+			<ScatterSource Include="..\ui\image\fgui\scatter\**\*.png;..\ui\image\fgui\scatter\*manifest.json;..\ui\image\fgui\scatter\*manifest.bytes" />
+			<MissingScatter Include="@(ScatterSource)"
+			                Condition="!Exists('$(ScatterMirrorDir)\%(ScatterSource.RecursiveDir)%(ScatterSource.Filename)%(ScatterSource.Extension)') and !$([System.Text.RegularExpressions.Regex]::IsMatch('%(ScatterSource.Filename)', '(?i)_atlas[0-9]+(_[0-9]+)*$'))" />
+		</ItemGroup>
+		<Copy SourceFiles="@(MissingScatter)" DestinationFiles="@(MissingScatter->'$(ScatterMirrorDir)\%(RecursiveDir)%(Filename)%(Extension)')" />
+	</Target>
+
 	<Target Name="SyncClientRuntimeManaged" AfterTargets="Build"
 	        Condition="'$(Configuration)' == 'Client-Debug' or '$(Configuration)' == 'Client-Release' or '$(Configuration)' == 'Client-Resource'">
 		<ItemGroup>

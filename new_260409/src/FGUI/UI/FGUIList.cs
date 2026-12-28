@@ -17,11 +17,16 @@ public class GList : GComponent
     private string? _defaultItem;
     private int _lastSelectedIndex = -1;
     private readonly List<int> _selectedIndices = new();
+    private IReadOnlyList<int>? _selectedIndicesView;
+    // 列表保留用户选择顺序，集合避免范围选择时逐项查找。
+    private readonly HashSet<int> _selectedIndexSet = new();
     private bool _virtual;
     private bool _scrollItemToViewOnClick;
     private bool _foldInvisibleItems;
     private int _numItems, _firstIndex;
     private float _itemWidth, _itemHeight;
+    private Func<int, float>? _itemHeightProvider;
+    private VirtualRowLayout? _rows;
     
     // SCE VirtualizingPanel bridge
     private object? _virtualPanel;
@@ -29,12 +34,15 @@ public class GList : GComponent
     private bool _virtualPanelAttached;
     private bool _virtualScrollListenerBound;
     private bool _isDisposing;
-    private readonly Dictionary<int, GObject> _virtualItems = new();
-    private readonly Dictionary<object, object> _nativeVirtualSlotChildren = new();
+    private readonly Dictionary<object, GObject> _nativeVirtualSlots = new(ReferenceEqualityComparer.Instance);
+    private bool _updatingWindow;
+    private object? _extentMarker;
+    private float _extentWidth, _extentHeight;
     private readonly HashSet<GObject> _boundItemClickHandlers = new();
     private readonly Dictionary<string, Stack<GObject>> _itemPool = new(StringComparer.Ordinal);
     private readonly Dictionary<GObject, string> _itemPoolKeyByObject = new();
     private bool _batchAddingItems;
+    private bool _childOrderDirty;
     private int _batchUpdateDepth;
     private const int MaxPoolSizePerKey = 128;
     private const bool EnablePoolDiagLogs = false;
@@ -50,6 +58,21 @@ public class GList : GComponent
 
     public Action<int, GObject>? ItemRenderer { get; set; }
     public Func<int, string?>? ItemProvider { get; set; }
+
+    /// <summary>
+    /// 单列虚拟列表的逻辑行高（不含行距）。未指定时沿用定高布局。
+    /// 行高数据变化但总数不变时，调用 RefreshVirtualList 重新测量。
+    /// </summary>
+    public Func<int, float>? ItemHeightProvider
+    {
+        get => _itemHeightProvider;
+        set
+        {
+            if (_itemHeightProvider == value) return;
+            _itemHeightProvider = value;
+            if (_virtual && _numItems > 0) RefreshVirtualList();
+        }
+    }
     
     /// <summary>
     /// 列表项点击事件
@@ -61,10 +84,10 @@ public class GList : GComponent
     /// </summary>
     public EventListener OnRightClickItem => _onRightClickItem ??= new EventListener();
 
-    public ListLayoutType Layout { get => _layout; set { if (_layout != value) { _layout = value; SetBoundsChangedFlag(); } } }
+    public ListLayoutType Layout { get => _layout; set { if (_layout != value) { _layout = value; InvalidateLayout(); } } }
     public int LineCount { get => _lineCount; set => _lineCount = value; }
     public int ColumnCount { get => _columnCount; set => _columnCount = value; }
-    public int LineGap { get => _lineGap; set { if (_lineGap != value) { _lineGap = value; SetBoundsChangedFlag(); } } }
+    public int LineGap { get => _lineGap; set { if (_lineGap != value) { _lineGap = value; InvalidateLayout(); } } }
     public int ColumnGap { get => _columnGap; set { if (_columnGap != value) { _columnGap = value; SetBoundsChangedFlag(); } } }
     public AlignType Align { get => _align; set => _align = value; }
     public VertAlignType VerticalAlign { get => _verticalAlign; set => _verticalAlign = value; }
@@ -80,6 +103,20 @@ public class GList : GComponent
         _batchUpdateDepth++;
     }
 
+    internal bool DeferChildOrderSync()
+    {
+        if (!SuppressAutoEnsureBounds) return false;
+        _childOrderDirty = true;
+        return true;
+    }
+
+    private void FlushChildOrder()
+    {
+        if (!_childOrderDirty || SuppressAutoEnsureBounds) return;
+        _childOrderDirty = false;
+        SCERenderContext.Instance.SyncNativeChildOrder(this);
+    }
+
     public void EndUpdate()
     {
         if (_batchUpdateDepth <= 0)
@@ -89,7 +126,8 @@ public class GList : GComponent
         }
 
         _batchUpdateDepth--;
-        if (_batchUpdateDepth == 0 && !_virtual && !UnderConstruct)
+        FlushChildOrder();
+        if (!SuppressAutoEnsureBounds && !_virtual && !UnderConstruct)
         {
             EnsureBoundsCorrect();
         }
@@ -100,7 +138,19 @@ public class GList : GComponent
         get => _virtual ? _numItems : _children.Count;
         set
         {
-            if (_virtual) { if (_numItems != value) { _numItems = value; RefreshVirtualList(); } }
+            if (_virtual)
+            {
+                ArgumentOutOfRangeException.ThrowIfNegative(value);
+                if (_numItems == value) return;
+                if (value < _numItems)
+                {
+                    _selectedIndices.RemoveAll(index => index >= value);
+                    _selectedIndexSet.RemoveWhere(index => index >= value);
+                    if (_lastSelectedIndex >= value) _lastSelectedIndex = -1;
+                }
+                _numItems = value;
+                RefreshVirtualList();
+            }
             else
             {
                 BeginUpdate();
@@ -129,15 +179,23 @@ public class GList : GComponent
     }
 
     public int SelectedIndex { get => _selectedIndices.Count > 0 ? _selectedIndices[0] : -1; set { ClearSelection(); if (value >= 0 && value < NumItems) AddSelection(value); } }
-    public IReadOnlyList<int> SelectedIndices => _selectedIndices.AsReadOnly();
+    public IReadOnlyList<int> SelectedIndices => _selectedIndicesView ??= _selectedIndices.AsReadOnly();
 
     public void SetVirtual() 
     { 
         if (!_virtual) 
         { 
-            _virtual = true; 
-            RemoveChildren();
+            EnsureItemSizeHintsFromChildren();
+            _virtual = true;
+            RemoveChildrenToPool();
             BindVirtualScrollListener();
+
+            // 已有 ScrollPane 时由它独占滚动位置，避免叠加两个滚动面板和异步回调竞态。
+            if (ScrollPane != null)
+            {
+                ScrollPane.SetViewSize(Width, Height);
+                return;
+            }
             
             // Create SCE VirtualizingPanel if adapter supports it
             var adapter = SCERenderContext.Instance.Adapter;
@@ -205,31 +263,9 @@ public class GList : GComponent
             return;
         }
 
-        // 左键点击
-        item.OnClick.Add((ctx) =>
-        {
-            int index = GetChildIndex(item);
-            if (_virtual)
-                index = ChildIndexToItemIndex(index);
-            
-            if (index >= 0)
-            {
-                DispatchItemEvent(item, ctx, false);
-            }
-        });
-        
-        // 右键点击
-        item.OnRightClick.Add((ctx) =>
-        {
-            int index = GetChildIndex(item);
-            if (_virtual)
-                index = ChildIndexToItemIndex(index);
-            
-            if (index >= 0)
-            {
-                DispatchItemEvent(item, ctx, true);
-            }
-        });
+        // 复用后索引可能变化，由 DispatchItemEvent 在点击时统一查找。
+        item.OnClick.Add(ctx => DispatchItemEvent(item, ctx, false));
+        item.OnRightClick.Add(ctx => DispatchItemEvent(item, ctx, true));
     }
     
     /// <summary>
@@ -256,7 +292,7 @@ public class GList : GComponent
                 // Ctrl+Click 切换选择状态
                 if (sourceCtx.inputEvent?.ctrl == true)
                 {
-                    if (_selectedIndices.Contains(index))
+                    if (_selectedIndexSet.Contains(index))
                         RemoveSelection(index);
                     else
                         AddSelection(index, false);
@@ -277,7 +313,7 @@ public class GList : GComponent
             }
             else if (_selectionMode == ListSelectionMode.Multiple_SingleClick)
             {
-                if (_selectedIndices.Contains(index))
+                if (_selectedIndexSet.Contains(index))
                     RemoveSelection(index);
                 else
                     AddSelection(index, false);
@@ -370,7 +406,7 @@ public class GList : GComponent
         LogPoolDiag("recycle", poolKey, stack.Count, "ok");
     }
 
-    private static void PreparePooledItemForRecycle(GObject obj)
+    private static void PreparePooledItemForRecycle(GObject obj, bool resetPosition = true)
     {
         obj.Visible = true;
         obj.Touchable = true;
@@ -378,7 +414,7 @@ public class GList : GComponent
         obj.Alpha = 1f;
         obj.Rotation = 0f;
         obj.SetScale(1f, 1f);
-        obj.SetXY(0f, 0f);
+        if (resetPosition) obj.SetXY(0f, 0f);
         if (obj is GButton button)
         {
             button.Selected = false;
@@ -448,30 +484,48 @@ public class GList : GComponent
 
     public void AddSelection(int index, bool scrollItToView = false)
     {
-        if (_selectionMode == ListSelectionMode.None) return;
+        if (_selectionMode == ListSelectionMode.None || index < 0 || index >= NumItems) return;
         if (_selectionMode == ListSelectionMode.Single) ClearSelection();
-        if (!_selectedIndices.Contains(index))
+        if (_selectedIndexSet.Add(index))
         {
             _selectedIndices.Add(index);
             _lastSelectedIndex = index;
-            if (!_virtual && index < _children.Count) { var obj = _children[index] as GButton; if (obj != null) obj.Selected = true; }
+            SetItemSelected(index, true);
         }
+        if (scrollItToView) ScrollToView(index);
     }
 
     public void RemoveSelection(int index)
     {
-        if (_selectedIndices.Remove(index) && !_virtual && index < _children.Count)
-        {
-            var obj = _children[index] as GButton;
-            if (obj != null) obj.Selected = false;
-        }
+        if (!_selectedIndexSet.Remove(index)) return;
+        _selectedIndices.Remove(index);
+        SetItemSelected(index, false);
+    }
+
+    private void SetItemSelected(int index, bool selected)
+    {
+        int slot = ItemIndexToChildIndex(index);
+        if ((uint)slot < (uint)_children.Count && _children[slot] is GButton button)
+            button.Selected = selected;
     }
 
     public void ClearSelection()
     {
-        foreach (int index in _selectedIndices.ToArray())
-            if (!_virtual && index < _children.Count) { var obj = _children[index] as GButton; if (obj != null) obj.Selected = false; }
+        if (_virtual)
+        {
+            for (int i = 0; i < _children.Count; i++)
+                if (_children[i] is GButton button && _selectedIndexSet.Contains(_firstIndex + i))
+                    button.Selected = false;
+        }
+        else
+        {
+            // 按钮状态变更可能触发控制器回调，遍历时仍需快照。
+            foreach (int index in _selectedIndices.ToArray())
+                if (index < _children.Count && _children[index] is GButton button)
+                    button.Selected = false;
+        }
         _selectedIndices.Clear();
+        _selectedIndexSet.Clear();
     }
 
     public void SelectAll()
@@ -484,9 +538,13 @@ public class GList : GComponent
     public void SelectReverse()
     {
         if (_selectionMode == ListSelectionMode.Single || _selectionMode == ListSelectionMode.None) return;
-        var current = _selectedIndices.ToList();
+        var current = new System.Collections.BitArray(NumItems);
+        foreach (int index in _selectedIndices)
+            if ((uint)index < (uint)current.Length)
+                current[index] = true;
         ClearSelection();
-        for (int i = 0; i < NumItems; i++) if (!current.Contains(i)) AddSelection(i);
+        for (int i = 0; i < NumItems; i++)
+            if (i >= current.Length || !current[i]) AddSelection(i);
     }
 
     /// <summary>
@@ -525,37 +583,8 @@ public class GList : GComponent
             if (_numItems == 0)
                 return;
 
-            // 简化实现：计算项目的大概位置
-            // 完整实现需要 UpdateBounds() 提供准确的位置信息
-            System.Drawing.RectangleF rect;
-
-            if (_layout == ListLayoutType.SingleColumn || _layout == ListLayoutType.FlowHorizontal)
-            {
-                // 垂直布局
-                float itemH = _itemHeight > 0 ? _itemHeight : 50;
-                float pos = index * (itemH + _lineGap);
-                rect = new System.Drawing.RectangleF(0, pos, _itemWidth > 0 ? _itemWidth : Width, itemH);
-            }
-            else if (_layout == ListLayoutType.SingleRow || _layout == ListLayoutType.FlowVertical)
-            {
-                // 水平布局
-                float itemW = _itemWidth > 0 ? _itemWidth : 100;
-                float pos = index * (itemW + _columnGap);
-                rect = new System.Drawing.RectangleF(pos, 0, itemW, _itemHeight > 0 ? _itemHeight : Height);
-            }
-            else
-            {
-                // 分页布局 - 简化实现
-                float itemW = _itemWidth > 0 ? _itemWidth : 100;
-                float itemH = _itemHeight > 0 ? _itemHeight : 50;
-                int colCount = _columnCount > 0 ? _columnCount : 1;
-                int row = index / colCount;
-                int col = index % colCount;
-                rect = new System.Drawing.RectangleF(
-                    col * (itemW + _columnGap),
-                    row * (itemH + _lineGap),
-                    itemW, itemH);
-            }
+            CalculateItemPosition(index, out float x, out float y);
+            var rect = new System.Drawing.RectangleF(x, y, ItemWidth, _rows?.Height(index) ?? ItemHeight);
 
             if (ScrollPane != null)
                 ScrollPane.ScrollToView(rect, animate, setFirst);
@@ -585,25 +614,9 @@ public class GList : GComponent
         if (ScrollPane == null)
             return 0;
 
-        for (int i = 0; i < NumItems; i++)
-        {
-            if (_virtual)
-            {
-                // 虚拟列表：检查索引是否在可见范围内
-                if (i >= _firstIndex && i < _firstIndex + _children.Count)
-                {
-                    int childIndex = i - _firstIndex;
-                    if (childIndex < _children.Count && ScrollPane.IsChildInView(_children[childIndex]))
-                        return i;
-                }
-            }
-            else
-            {
-                // 普通列表
-                if (i < _children.Count && ScrollPane.IsChildInView(_children[i]))
-                    return i;
-            }
-        }
+        for (int i = 0; i < _children.Count; i++)
+            if (ScrollPane.IsChildInView(_children[i]))
+                return ChildIndexToItemIndex(i);
 
         return -1;
     }
@@ -618,7 +631,7 @@ public class GList : GComponent
         if (!_virtual)
             return index;
 
-        return _firstIndex + index;
+        return (uint)index < (uint)_children.Count ? _firstIndex + index : -1;
     }
 
     /// <summary>
@@ -661,8 +674,7 @@ public class GList : GComponent
         // 简化实现：基于项目尺寸和间距计算
         if (_layout == ListLayoutType.SingleColumn)
         {
-            float itemH = _itemHeight > 0 ? _itemHeight : 50;
-            float totalHeight = itemCount * itemH + (itemCount - 1) * _lineGap;
+            float totalHeight = _rows?.Bottom(itemCount - 1) ?? (itemCount - 1) * RowStep + ItemHeight;
             SetSize(Width, Math.Max(totalHeight, minSize));
         }
         else if (_layout == ListLayoutType.SingleRow)
@@ -695,265 +707,245 @@ public class GList : GComponent
 
     private int _curLineItemCount = 1;
     private int _curLineItemCount2 = 1;
-    private bool _virtualListChanged = true;
+    private float ItemWidth => _itemWidth > 0 ? _itemWidth : 100;
+    private float ItemHeight => _itemHeight > 0 ? _itemHeight : 50;
+    private float ColumnStep => Math.Max(1, ItemWidth + _columnGap);
+    private float RowStep => Math.Max(1, ItemHeight + _lineGap);
 
-    private void RefreshVirtualList()
+    private void InvalidateLayout()
     {
-        if (!_virtual) return;
-
-        var adapter = SCERenderContext.Instance.Adapter;
-
-        // Use SCE native VirtualizingPanel if available
-        if (_useNativeVirtual && _virtualPanel != null && adapter != null)
-        {
-            var renderedByNativeVirtual = false;
-            EnsureNativeVirtualPanelAttached(adapter);
-            adapter.SetVirtualizingPanelItems(_virtualPanel, _numItems, (index, nativeControl) =>
-            {
-                renderedByNativeVirtual = true;
-                // Get or create FGUI item for this index
-                if (!_virtualItems.TryGetValue(index, out var item))
-                {
-                    item = CreateItemFromPool();
-                    if (item != null)
-                    {
-                        _virtualItems[index] = item;
-                    }
-                }
-
-                if (item != null)
-                {
-                    // Call user's ItemRenderer
-                    ItemRenderer?.Invoke(index, item);
-
-                    // Sync FGUI item to native control
-                    var itemNative = item.NativeObject ?? SCERenderContext.Instance.CreateNativeControl(item);
-                    if (itemNative != null)
-                    {
-                        if (_nativeVirtualSlotChildren.TryGetValue(nativeControl, out var previousNative) &&
-                            !ReferenceEquals(previousNative, itemNative))
-                        {
-                            adapter.RemoveChild(nativeControl, previousNative);
-                        }
-
-                        // The native control from VirtualizingPanel should be used as parent
-                        adapter.AddChild(nativeControl, itemNative);
-                        _nativeVirtualSlotChildren[nativeControl] = itemNative;
-                    }
-                }
-            });
-
-            adapter.RefreshVirtualizingPanel(_virtualPanel);
-            if (renderedByNativeVirtual || _numItems <= 0)
-            {
-                return;
-            }
-
-            // Native virtualization callback did not fire; fall back to manual virtual path.
-            _useNativeVirtual = false;
-        }
-
-        // Manual fallback implementation (stability-first):
-        // when native virtual panel is unavailable, render all items once and let native scroll container
-        // handle viewport movement. This avoids repeated recycle/reposition jitter.
-        if (ScrollPane == null)
-            return;
-
-        // Calculate line item count for different layouts
-        if (_virtualListChanged)
-        {
-            _virtualListChanged = false;
-
-            if (_layout == ListLayoutType.SingleColumn || _layout == ListLayoutType.SingleRow)
-            {
-                _curLineItemCount = 1;
-            }
-            else if (_layout == ListLayoutType.FlowHorizontal)
-            {
-                if (_columnCount > 0)
-                    _curLineItemCount = _columnCount;
-                else
-                {
-                    float itemW = _itemWidth > 0 ? _itemWidth : 100;
-                    _curLineItemCount = (int)Math.Floor((ScrollPane.ViewWidth + _columnGap) / (itemW + _columnGap));
-                    if (_curLineItemCount <= 0)
-                        _curLineItemCount = 1;
-                }
-            }
-            else if (_layout == ListLayoutType.FlowVertical)
-            {
-                if (_lineCount > 0)
-                    _curLineItemCount = _lineCount;
-                else
-                {
-                    float itemH = _itemHeight > 0 ? _itemHeight : 50;
-                    _curLineItemCount = (int)Math.Floor((ScrollPane.ViewHeight + _lineGap) / (itemH + _lineGap));
-                    if (_curLineItemCount <= 0)
-                        _curLineItemCount = 1;
-                }
-            }
-            else // Pagination
-            {
-                if (_columnCount > 0)
-                    _curLineItemCount = _columnCount;
-                else
-                {
-                    float itemW = _itemWidth > 0 ? _itemWidth : 100;
-                    _curLineItemCount = (int)Math.Floor((ScrollPane.ViewWidth + _columnGap) / (itemW + _columnGap));
-                    if (_curLineItemCount <= 0)
-                        _curLineItemCount = 1;
-                }
-
-                if (_lineCount > 0)
-                    _curLineItemCount2 = _lineCount;
-                else
-                {
-                    float itemH = _itemHeight > 0 ? _itemHeight : 50;
-                    _curLineItemCount2 = (int)Math.Floor((ScrollPane.ViewHeight + _lineGap) / (itemH + _lineGap));
-                    if (_curLineItemCount2 <= 0)
-                        _curLineItemCount2 = 1;
-                }
-            }
-        }
-
-        // Calculate content size
-        float ch = 0, cw = 0;
-        if (_numItems > 0)
-        {
-            int len = (int)Math.Ceiling((float)_numItems / _curLineItemCount) * _curLineItemCount;
-            int len2 = Math.Min(_curLineItemCount, _numItems);
-
-            if (_layout == ListLayoutType.SingleColumn || _layout == ListLayoutType.FlowHorizontal)
-            {
-                // Vertical scrolling
-                float itemH = _itemHeight > 0 ? _itemHeight : 50;
-                int rows = (int)Math.Ceiling((float)_numItems / _curLineItemCount);
-                ch = rows * itemH + (rows - 1) * _lineGap;
-
-                if (_autoResizeItem)
-                    cw = ScrollPane.ViewWidth;
-                else
-                {
-                    float itemW = _itemWidth > 0 ? _itemWidth : 100;
-                    cw = len2 * itemW + (len2 - 1) * _columnGap;
-                }
-            }
-            else if (_layout == ListLayoutType.SingleRow || _layout == ListLayoutType.FlowVertical)
-            {
-                // Horizontal scrolling
-                float itemW = _itemWidth > 0 ? _itemWidth : 100;
-                int cols = (int)Math.Ceiling((float)_numItems / _curLineItemCount);
-                cw = cols * itemW + (cols - 1) * _columnGap;
-
-                if (_autoResizeItem)
-                    ch = ScrollPane.ViewHeight;
-                else
-                {
-                    float itemH = _itemHeight > 0 ? _itemHeight : 50;
-                    ch = len2 * itemH + (len2 - 1) * _lineGap;
-                }
-            }
-            else // Pagination
-            {
-                int pageCount = (int)Math.Ceiling((float)len / (_curLineItemCount * _curLineItemCount2));
-                cw = pageCount * ScrollPane.ViewWidth;
-                ch = ScrollPane.ViewHeight;
-            }
-        }
-
-        ScrollPane.SetContentSize(cw, ch);
-        RenderManualFallbackAllItems();
+        if (_virtual) RefreshVirtualList();
+        else SetBoundsChangedFlag();
     }
 
-    /// <summary>
-    /// 处理滚动，更新可见项目
-    /// </summary>
-    private void HandleScroll()
+    protected override void HandleSizeChanged()
     {
-        if (!_virtual || ScrollPane == null)
+        base.HandleSizeChanged();
+        if (!_virtual || ScrollPane == null) return;
+        ScrollPane.SetViewSize(Width, Height);
+        RefreshVirtualList();
+    }
+
+    // 同一条数的数据内容更新时也可以主动刷新当前窗口。
+    public void RefreshVirtualList()
+    {
+        if (!_virtual || _updatingWindow || _isDisposing || Disposed) return;
+        if (ScrollPane == null)
+        {
+            var adapter = SCERenderContext.Instance.Adapter;
+            if (_useNativeVirtual && _virtualPanel != null && adapter != null)
+            {
+                EnsureNativeVirtualPanelAttached(adapter);
+                adapter.SetVirtualizingPanelItems(_virtualPanel, _numItems, BindNativeSlot);
+                adapter.RefreshVirtualizingPanel(_virtualPanel);
+            }
             return;
-
-        // Calculate which items should be visible
-        int newFirstIndex = 0;
-        int newLastIndex = _numItems - 1;
-
-        if (_layout == ListLayoutType.SingleColumn || _layout == ListLayoutType.FlowHorizontal)
-        {
-            // Vertical scrolling
-            float scrollY = ScrollPane.ScrollingPosY;
-            float viewHeight = ScrollPane.ViewHeight;
-            float itemH = _itemHeight > 0 ? _itemHeight : 50;
-
-            // Calculate first visible row
-            int firstRow = (int)Math.Floor(scrollY / (itemH + _lineGap));
-            // Calculate last visible row (add buffer)
-            int lastRow = (int)Math.Ceiling((scrollY + viewHeight) / (itemH + _lineGap)) + 1;
-
-            newFirstIndex = Math.Max(0, firstRow * _curLineItemCount);
-            newLastIndex = Math.Min(_numItems - 1, (lastRow + 1) * _curLineItemCount - 1);
-        }
-        else if (_layout == ListLayoutType.SingleRow || _layout == ListLayoutType.FlowVertical)
-        {
-            // Horizontal scrolling
-            float scrollX = ScrollPane.ScrollingPosX;
-            float viewWidth = ScrollPane.ViewWidth;
-            float itemW = _itemWidth > 0 ? _itemWidth : 100;
-
-            // Calculate first visible column
-            int firstCol = (int)Math.Floor(scrollX / (itemW + _columnGap));
-            // Calculate last visible column (add buffer)
-            int lastCol = (int)Math.Ceiling((scrollX + viewWidth) / (itemW + _columnGap)) + 1;
-
-            newFirstIndex = Math.Max(0, firstCol * _curLineItemCount);
-            newLastIndex = Math.Min(_numItems - 1, (lastCol + 1) * _curLineItemCount - 1);
-        }
-        else // Pagination
-        {
-            float scrollX = ScrollPane.ScrollingPosX;
-            float viewWidth = ScrollPane.ViewWidth;
-            int page = (int)Math.Floor(scrollX / viewWidth);
-            int itemsPerPage = _curLineItemCount * _curLineItemCount2;
-
-            newFirstIndex = page * itemsPerPage;
-            newLastIndex = Math.Min(_numItems - 1, (page + 1) * itemsPerPage - 1);
         }
 
-        // Clamp indices
-        newFirstIndex = Math.Max(0, Math.Min(newFirstIndex, _numItems - 1));
-        newLastIndex = Math.Max(0, Math.Min(newLastIndex, _numItems - 1));
-
-        var rangeChanged = newFirstIndex != _firstIndex || newLastIndex - newFirstIndex + 1 != _children.Count;
-        if (rangeChanged)
+        _updatingWindow = true;
+        try
         {
-            _firstIndex = newFirstIndex;
-            int visibleCount = newLastIndex - newFirstIndex + 1;
-
-            // Adjust children count
-            while (_children.Count < visibleCount)
+            var template = _defaultItem;
+            if (string.IsNullOrEmpty(template) && _numItems > 0)
+                template = ItemProvider?.Invoke(0);
+            if (!string.IsNullOrEmpty(template) && TryResolvePoolItem(template, out var item, out _))
             {
-                var item = AddItemFromPool();
-                if (item == null) break;
-            }
-            while (_children.Count > visibleCount)
-            {
-                ReturnToPool(RemoveChildAt(_children.Count - 1));
+                if (item!.Width > 0) _itemWidth = item.Width;
+                if (item.Height > 0) _itemHeight = item.Height;
             }
 
+            UpdateVirtualContentSize(ScrollPane);
+            SyncVirtualExtent();
+            UpdateVirtualWindow(ScrollPane, true);
+        }
+        finally
+        {
+            _updatingWindow = false;
+        }
+    }
+
+    private void BindNativeSlot(int index, object slot)
+    {
+        var adapter = SCERenderContext.Instance.Adapter;
+        if (adapter == null || Disposed || _isDisposing || (uint)index >= (uint)_numItems) return;
+        // 原生面板会复用槽位，不要按历史数据索引永久保留控件。
+        if (!_nativeVirtualSlots.TryGetValue(slot, out var item))
+        {
+            if (string.IsNullOrEmpty(_defaultItem)) return;
+            item = GetFromPool(_defaultItem);
+            if (item == null) return;
+            _nativeVirtualSlots[slot] = item;
+        }
+        ItemRenderer?.Invoke(index, item);
+        var native = item.NativeObject ?? SCERenderContext.Instance.CreateNativeControl(item);
+        if (native != null) adapter.AddChild(slot, native);
+    }
+
+    private void UpdateVirtualContentSize(ScrollPane pane)
+    {
+        var previous = _rows;
+        if (_layout == ListLayoutType.SingleColumn && _itemHeightProvider != null && _numItems > 0)
+        {
+            var layout = new VirtualRowLayout(_numItems, _itemHeightProvider, ItemHeight, _lineGap);
+            // 前面条目的高度变化时，保留视口顶部的条目及其行内偏移。
+            int anchor = previous?.RowAt(pane.PosY) ?? -1;
+            float offset = anchor >= 0 ? pane.PosY - previous!.Top(anchor) : 0;
+            _rows = layout;
+            pane.SetContentSize(_autoResizeItem ? pane.ViewWidth : ItemWidth, layout.Bottom(_numItems - 1));
+            if (anchor >= 0 && anchor < layout.Count)
+                pane.PosY = layout.Top(anchor) + Math.Min(offset, layout.Height(anchor));
+            return;
+        }
+        _rows = null;
+        if (previous != null)
+        {
+            foreach (var child in _children)
+                child.SetSize(child.Width, ItemHeight, true);
         }
 
-        if (rangeChanged)
+        int columns = _columnCount > 0 ? _columnCount : Math.Max(1, (int)((pane.ViewWidth + _columnGap) / ColumnStep));
+        int rows = _lineCount > 0 ? _lineCount : Math.Max(1, (int)((pane.ViewHeight + _lineGap) / RowStep));
+        _curLineItemCount = _layout switch
         {
-            for (int i = 0; i < _children.Count; i++)
-            {
-                int itemIndex = _firstIndex + i;
-                if (itemIndex >= _numItems) break;
+            ListLayoutType.FlowHorizontal or ListLayoutType.Pagination => columns,
+            ListLayoutType.FlowVertical => rows,
+            _ => 1
+        };
+        _curLineItemCount2 = _layout == ListLayoutType.Pagination ? rows : 1;
 
-                var child = _children[i];
-                CalculateItemPosition(itemIndex, out float x, out float y);
+        if (_numItems == 0)
+        {
+            pane.SetContentSize(0, 0);
+            return;
+        }
+
+        int lines = 1 + (_numItems - 1) / _curLineItemCount;
+        int cross = Math.Min(_numItems, _curLineItemCount);
+        if (_layout == ListLayoutType.Pagination)
+            pane.SetContentSize((1 + (lines - 1) / rows) * pane.ViewWidth, pane.ViewHeight);
+        else if (_layout == ListLayoutType.SingleColumn || _layout == ListLayoutType.FlowHorizontal)
+            pane.SetContentSize(_autoResizeItem ? pane.ViewWidth : (cross - 1) * ColumnStep + ItemWidth,
+                (lines - 1) * RowStep + ItemHeight);
+        else
+            pane.SetContentSize((lines - 1) * ColumnStep + ItemWidth,
+                _autoResizeItem ? pane.ViewHeight : (cross - 1) * RowStep + ItemHeight);
+    }
+
+    // SCE 按已挂载子控件推导可滚动范围；透明末端标记使窗口换项时滚动条保持稳定。
+    internal void SyncVirtualExtent()
+    {
+        var adapter = SCERenderContext.Instance.Adapter;
+        if (!_virtual || ScrollPane == null || adapter == null || NativeObject == null) return;
+        float scale = UIRuntime.ContentScaleFactor;
+        float width = ScrollPane.ContentWidth * scale;
+        float height = ScrollPane.ContentHeight * scale;
+        if (_extentMarker == null)
+        {
+            if (_numItems == 0) return;
+            _extentMarker = adapter.CreatePanel();
+            if (_extentMarker == null) return;
+            adapter.SetSize(_extentMarker, 1, 1);
+            adapter.SetTouchable(_extentMarker, false);
+            adapter.SetBlockPointerEvents(_extentMarker, false);
+            adapter.AddChild(NativeObject, _extentMarker);
+        }
+        if (width == _extentWidth && height == _extentHeight) return;
+        adapter.SetPosition(_extentMarker, Math.Max(0, width - 1), Math.Max(0, height - 1));
+        _extentWidth = width;
+        _extentHeight = height;
+    }
+
+    private (int First, int Count) GetVirtualWindow(ScrollPane pane)
+    {
+        if (_rows != null) return _rows.Window(pane.ScrollingPosY, pane.ViewHeight);
+        bool vertical = _layout == ListLayoutType.SingleColumn || _layout == ListLayoutType.FlowHorizontal;
+        float view = vertical ? pane.ViewHeight : pane.ViewWidth;
+        float position = vertical ? pane.ScrollingPosY : pane.ScrollingPosX;
+        float step = _layout == ListLayoutType.Pagination ? Math.Max(1, view) : vertical ? RowStep : ColumnStep;
+        int perLine = _curLineItemCount * _curLineItemCount2;
+        int lines = _numItems == 0 ? 0 : 1 + (_numItems - 1) / perLine;
+        // 两侧各预留一行，首尾夹紧，连续滚动时保持稳定的槽位数。
+        int capacity = view > 0 ? (int)Math.Ceiling(view / step) + 2 : 0;
+        int firstLine = Math.Clamp((int)Math.Floor(position / step) - 1, 0, Math.Max(0, lines - capacity));
+        int first = firstLine * perLine;
+        int count = Math.Min(_numItems - first, capacity * perLine);
+        return (first, count);
+    }
+
+    private void UpdateVirtualWindow(ScrollPane pane, bool force)
+    {
+        var (first, count) = GetVirtualWindow(pane);
+        int shift = first - _firstIndex;
+        if (!force && shift == 0 && count == _children.Count) return;
+
+        BeginUpdate();
+        try
+        {
+            int oldFirst = _firstIndex;
+            int oldEnd = oldFirst + _children.Count;
+            _firstIndex = first;
+            bool resizeOverlap = shift != 0 && count != _children.Count &&
+                first < oldEnd && oldFirst < first + count;
+            // 仅旋转槽位，交集内的控件、指针捕获及渲染结果均保留。
+            if (resizeOverlap)
+            {
+                // 变高行可能令窗口同时平移和伸缩。先保留交集，再在两端补齐新行。
+                RemoveChildrenToPool(first + count - oldFirst);
+                if (shift > 0) RemoveChildrenToPool(0, shift);
+            }
+            else if (_children.Count == count && shift != 0 && Math.Abs(shift) < count)
+            {
+                int split = shift > 0 ? shift : count + shift;
+                _children.Reverse(0, split);
+                _children.Reverse(split, count - split);
+                _children.Reverse();
+                _childOrderDirty = true;
+            }
+            else if (shift != 0)
+            {
+                force = true;
+            }
+
+            RemoveChildrenToPool(count);
+            for (int slot = 0; slot < count; slot++)
+            {
+                int index = first + slot;
+                bool retained = index >= oldFirst && index < oldEnd;
+                if (!force && retained) continue;
+                string? url = ItemProvider?.Invoke(index) ?? _defaultItem;
+                if (string.IsNullOrEmpty(url)) throw new InvalidOperationException("DefaultItem not set");
+                GObject? child = slot < _children.Count && (!resizeOverlap || retained) ? _children[slot] : null;
+                if (child != null && (ItemProvider != null || force) &&
+                    (!TryResolvePoolItem(url, out var template, out _) || !ReferenceEquals(template, child.PackageItem)))
+                {
+                    ReturnToPool(RemoveChildAt(slot));
+                    child = null;
+                }
+                if (child == null)
+                {
+                    child = GetFromPool(url) ?? throw new InvalidOperationException($"Failed to create item from '{url}'");
+                    ApplyListItemSafetyPipeline(child);
+                    SetupItemClickHandler(child);
+                    AddChildAt(child, slot);
+                }
+                else if (!retained || shift != 0 && force)
+                {
+                    RestoreClipSoftnessAlpha(child);
+                    PreparePooledItemForRecycle(child, resetPosition: false);
+                }
+                CalculateItemPosition(index, out float x, out float y);
                 child.SetXY(x, y);
-                ItemRenderer?.Invoke(itemIndex, child);
+                ItemRenderer?.Invoke(index, child);
+                if (_rows != null) child.SetSize(child.Width, _rows.Height(index), true);
+                if (child is GButton button) button.Selected = _selectedIndexSet.Contains(index);
             }
         }
+        finally
+        {
+            EndUpdate();
+        }
+        // 滚动事件结束时 ScrollPane 自行更新羽化；只有数据刷新需要额外处理。
+        if (force) UpdateClipSoftness();
     }
 
     /// <summary>
@@ -961,32 +953,30 @@ public class GList : GComponent
     /// </summary>
     private void CalculateItemPosition(int index, out float x, out float y)
     {
-        float itemW = _itemWidth > 0 ? _itemWidth : 100;
-        float itemH = _itemHeight > 0 ? _itemHeight : 50;
 
         if (_layout == ListLayoutType.SingleColumn)
         {
             x = 0;
-            y = index * (itemH + _lineGap);
+            y = _rows?.Top(index) ?? index * RowStep;
         }
         else if (_layout == ListLayoutType.SingleRow)
         {
-            x = index * (itemW + _columnGap);
+            x = index * ColumnStep;
             y = 0;
         }
         else if (_layout == ListLayoutType.FlowHorizontal)
         {
             int row = index / _curLineItemCount;
             int col = index % _curLineItemCount;
-            x = col * (itemW + _columnGap);
-            y = row * (itemH + _lineGap);
+            x = col * ColumnStep;
+            y = row * RowStep;
         }
         else if (_layout == ListLayoutType.FlowVertical)
         {
             int col = index / _curLineItemCount;
             int row = index % _curLineItemCount;
-            x = col * (itemW + _columnGap);
-            y = row * (itemH + _lineGap);
+            x = col * ColumnStep;
+            y = row * RowStep;
         }
         else // Pagination
         {
@@ -996,26 +986,11 @@ public class GList : GComponent
             int row = indexInPage / _curLineItemCount;
             int col = indexInPage % _curLineItemCount;
 
-            x = page * ScrollPane.ViewWidth + col * (itemW + _columnGap);
-            y = row * (itemH + _lineGap);
+            x = page * (ScrollPane?.ViewWidth ?? Width) + col * ColumnStep;
+            y = row * RowStep;
         }
     }
     
-    private GObject? CreateItemFromPool()
-    {
-        if (string.IsNullOrEmpty(_defaultItem)) return null;
-        return GetFromPool(_defaultItem);
-    }
-
-    private int CalculateVisibleCount()
-    {
-        if (ScrollPane == null) return _numItems;
-        float size = _layout == ListLayoutType.SingleColumn || _layout == ListLayoutType.FlowHorizontal ? ScrollPane.ViewHeight : ScrollPane.ViewWidth;
-        float itemSize = _layout == ListLayoutType.SingleColumn || _layout == ListLayoutType.FlowHorizontal ? _itemHeight : _itemWidth;
-        if (itemSize <= 0) return _numItems;
-        return Math.Min((int)Math.Ceiling(size / itemSize) + 1, _numItems);
-    }
-
     /// <summary>
     /// 更新列表布局和边界
     /// </summary>
@@ -1028,9 +1003,8 @@ public class GList : GComponent
         int cnt = _children.Count;
         if (cnt == 0)
         {
-            if (ScrollPane != null)
-                ScrollPane.SetContentSize(0, 0);
             _boundsChanged = false;
+            ScrollPane?.SetContentSize(0, 0);
             return;
         }
 
@@ -1400,10 +1374,9 @@ public class GList : GComponent
         // 处理对齐
         HandleAlign(cw, ch);
 
-        // 设置内容边界
-        if (ScrollPane != null)
-            ScrollPane.SetContentSize(cw, ch);
+        // 跨越可滚动阈值时 SetContentSize 会回调 UpdateSize，避免重入同一轮布局。
         _boundsChanged = false;
+        ScrollPane?.SetContentSize(cw, ch);
     }
 
     /// <summary>
@@ -1604,7 +1577,8 @@ public class GList : GComponent
         finally
         {
             _batchAddingItems = false;
-            if (!_virtual)
+            FlushChildOrder();
+            if (!SuppressAutoEnsureBounds && !_virtual)
             {
                 EnsureBoundsCorrect();
             }
@@ -1787,13 +1761,16 @@ public class GList : GComponent
 
         try
         {
-            // Snapshot first: item.Dispose may indirectly mutate list internals.
-            var virtualItems = new List<GObject>(_virtualItems.Values);
-            _virtualItems.Clear();
-            for (var i = virtualItems.Count - 1; i >= 0; i--)
-            {
-                virtualItems[i].Dispose();
-            }
+            // 数据回调常捕获整个页面；销毁时一并释放行高索引和点击监听。
+            ItemProvider = null;
+            ItemRenderer = null;
+            _itemHeightProvider = null;
+            _rows = null;
+            _onClickItem?.Clear();
+            _onRightClickItem?.Clear();
+            foreach (var item in _nativeVirtualSlots.Values)
+                item.Dispose();
+            _nativeVirtualSlots.Clear();
 
             foreach (var stack in _itemPool.Values)
             {
@@ -1820,7 +1797,11 @@ public class GList : GComponent
             }
             _virtualPanelAttached = false;
 
-            _nativeVirtualSlotChildren.Clear();
+            if (_extentMarker != null)
+            {
+                adapter?.Dispose(_extentMarker);
+                _extentMarker = null;
+            }
             UnbindVirtualScrollListener();
             base.Dispose();
         }
@@ -1856,45 +1837,15 @@ public class GList : GComponent
 
     private void HandleVirtualScrollEvent(EventContext _)
     {
-        if (!_virtual || _numItems <= 0 || ScrollPane == null)
+        if (_updatingWindow || _isDisposing || Disposed || _numItems <= 0 || ScrollPane == null) return;
+        _updatingWindow = true;
+        try
         {
-            return;
+            UpdateVirtualWindow(ScrollPane, false);
         }
-
-        // Native virtual path is driven by VirtualizingPanel callbacks.
-        // Manual fallback path renders all items at data-refresh time.
-        // Neither mode should re-run per-scroll reposition here.
-        return;
-    }
-
-    private void RenderManualFallbackAllItems()
-    {
-        if (!_virtual)
+        finally
         {
-            return;
-        }
-
-        var targetCount = Math.Max(0, _numItems);
-        while (_children.Count < targetCount)
-        {
-            var item = AddItemFromPool();
-            if (item == null)
-            {
-                break;
-            }
-        }
-
-        while (_children.Count > targetCount)
-        {
-            ReturnToPool(RemoveChildAt(_children.Count - 1));
-        }
-
-        for (int i = 0; i < _children.Count; i++)
-        {
-            var child = _children[i];
-            CalculateItemPosition(i, out float x, out float y);
-            child.SetXY(x, y);
-            ItemRenderer?.Invoke(i, child);
+            _updatingWindow = false;
         }
     }
 

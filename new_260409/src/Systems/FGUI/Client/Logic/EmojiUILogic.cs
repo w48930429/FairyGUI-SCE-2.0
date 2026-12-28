@@ -1,5 +1,6 @@
 #if CLIENT
 using System.Drawing;
+using System.Text;
 using FairyGUI;
 
 namespace GameEntry;
@@ -40,6 +41,14 @@ internal sealed partial class EmojiUILogic : FguiUILogicBase
         list.SetVirtual();
         list.ItemProvider = GetItemResource;
         list.ItemRenderer = RenderListItem;
+        var package = UIPackage.GetByName(PackageName);
+        int leftHeight = package?.GetItemByName("chatLeft")?.Height ?? 94;
+        int rightHeight = package?.GetItemByName("chatRight")?.Height ?? 90;
+        list.ItemHeightProvider = index =>
+        {
+            var row = messages[index];
+            return (row.FromMe ? rightHeight : leftHeight) + row.TextSize.Height - MessageLineHeight;
+        };
 
         btnSend1 = FindChildRecursive(view, "btnSend1");
         btnSend2 = FindChildRecursive(view, "btnSend2");
@@ -93,6 +102,13 @@ internal sealed partial class EmojiUILogic : FguiUILogicBase
         emojiSelect1?.Dispose();
         emojiSelect2?.Dispose();
 
+        if (list != null)
+        {
+            list.ItemRenderer = null;
+            list.ItemProvider = null;
+            if (!list.Disposed) list.NumItems = 0;
+            list.ItemHeightProvider = null;
+        }
         messages.Clear();
         list = null;
         input1 = null;
@@ -310,8 +326,11 @@ internal sealed partial class EmojiUILogic : FguiUILogicBase
             return;
         }
 
-        list.NumItems = messages.Count;
-        list.ScrollToView(messages.Count - 1, false);
+        // 到达历史条数上限后，数据已滚动但条数不变。
+        if (list.NumItems == messages.Count)
+            list.RefreshVirtualList();
+        else
+            list.NumItems = messages.Count;
         list.ScrollPane?.ScrollBottom();
     }
 
@@ -336,14 +355,53 @@ internal sealed partial class EmojiUILogic : FguiUILogicBase
         var msg = messages[index];
         if (!msg.FromMe && item.GetChild("name") is GTextField name)
         {
+            name.Width = Math.Max(name.InitWidth, MeasureMessage(msg.Sender).Width);
             name.Text = msg.Sender;
         }
 
         item.Icon = UIPackage.GetItemURL("Emoji", msg.SenderIcon);
         if (item.GetChild("msg") is GRichTextField msgText)
         {
+            // 模板的宽高关联拉伸背景，右对齐关联自动保持发送方气泡的右边缘。
+            msgText.SetSize(msg.TextSize.Width, msg.TextSize.Height);
             msgText.Text = msg.Msg;
         }
+    }
+
+    // 对应 chatLeft/chatRight 的 24 号字、28 高文本框、5 像素行距与限宽。
+    private const int MessageLineHeight = 28;
+    private const int MessageMaxWidth = 663;
+
+    internal static SizeF MeasureMessage(string text)
+    {
+        // Canvas 精确测量只在 OnRender 中可用。入队时按字形宽度估算，滚动不重算。
+        int width = 0, widest = 0, lines = 1;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (rune.Value == '\r') continue;
+            if (rune.Value == '\n')
+            {
+                lines++;
+                width = 0;
+                continue;
+            }
+            int advance = rune.Value switch
+            {
+                ' ' or 'i' or 'l' or '.' or ',' => 8,
+                'm' or 'w' or 'M' or 'W' => 23,
+                < 128 => 16,
+                _ => 24
+            };
+            if (width + advance > MessageMaxWidth - 4)
+            {
+                lines++;
+                width = 0;
+                widest = MessageMaxWidth;
+            }
+            width += advance;
+            widest = Math.Max(widest, width);
+        }
+        return new SizeF(Math.Clamp(widest + 4, 10, MessageMaxWidth), MessageLineHeight + (lines - 1) * 33);
     }
 
     private static string ParseEmojiMarkup(string text)
@@ -369,7 +427,10 @@ internal sealed partial class EmojiUILogic : FguiUILogicBase
         return parsed;
     }
 
-    private readonly record struct EmojiMessage(string Sender, string SenderIcon, string Msg, bool FromMe);
+    private readonly record struct EmojiMessage(string Sender, string SenderIcon, string Msg, bool FromMe)
+    {
+        public SizeF TextSize { get; } = MeasureMessage(Msg);
+    }
 }
 
 #endif

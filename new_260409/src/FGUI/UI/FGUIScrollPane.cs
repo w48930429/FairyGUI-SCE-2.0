@@ -422,6 +422,7 @@ public class ScrollPane
     {
         _dragging = false;
         _isHolding = false;
+        _scrolling = false;
     }
 
     private static float ResistedMove(float pos, float delta, float max, float dim)
@@ -860,7 +861,9 @@ public class ScrollPane
 
     public void Dispose()
     {
+        CancelDragging();
         KillTween();
+        _listeners.Clear();
         Owner = null;
     }
 }

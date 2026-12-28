@@ -7,6 +7,7 @@ namespace FairyGUI;
 public class GComponent : GObject
 {
     protected readonly List<GObject> _children = new();
+    private IReadOnlyList<GObject>? _childrenView;
     protected readonly List<Controller> _controllers = new();
     protected readonly List<Transition> _transitions = new();
     protected int _sortingChildCount;
@@ -100,7 +101,7 @@ public class GComponent : GObject
         }
     }
 
-    private void RestoreClipSoftnessAlpha(GObject child)
+    private protected void RestoreClipSoftnessAlpha(GObject child)
     {
         if (_clipSoftnessAlphaStates.Remove(child, out var state))
         {
@@ -181,6 +182,8 @@ public class GComponent : GObject
         _children.RemoveAt(index);
         if (child.NativeObject != null)
             Render.SCERenderContext.Instance.RemoveFromParent(child);
+        if (NativeObject != null && this is GList list)
+            list.DeferChildOrderSync();
         SetBoundsChangedFlag();
         TryAutoEnsureListBounds();
         if (dispose) child.Dispose();
@@ -245,6 +248,8 @@ public class GComponent : GObject
         _children.RemoveAt(oldIndex);
         if (index > _children.Count) index = _children.Count;
         _children.Insert(index, child);
+        if (NativeObject != null)
+            Render.SCERenderContext.Instance.SyncNativeChildOrder(this);
         SetBoundsChangedFlag();
         TryAutoEnsureListBounds();
     }
@@ -265,7 +270,7 @@ public class GComponent : GObject
         SetChildIndex(child2, index1);
     }
 
-    public IReadOnlyList<GObject> Children => _children.AsReadOnly();
+    public IReadOnlyList<GObject> Children => _childrenView ??= _children.AsReadOnly();
 
     public int NumControllers => _controllers.Count;
     public Controller? GetController(string name) => _controllers.FirstOrDefault(c => c.Name == name);
@@ -273,7 +278,12 @@ public class GComponent : GObject
     public void AddController(Controller controller) { _controllers.Add(controller); controller.Parent = this; }
     public void RemoveController(Controller controller) { int index = _controllers.IndexOf(controller); if (index >= 0) { controller.Parent = null; _controllers.RemoveAt(index); } }
 
-    public Transition? GetTransition(string name) => _transitions.FirstOrDefault(t => t.Name == name);
+    public Transition? GetTransition(string name)
+    {
+        foreach (var transition in _transitions)
+            if (transition.Name == name) return transition;
+        return null;
+    }
     public Transition? GetTransitionAt(int index) => (index >= 0 && index < _transitions.Count) ? _transitions[index] : null;
 
     internal void UpdateTransitionsFromRelations(GObject target, float dx, float dy)
@@ -329,6 +339,8 @@ public class GComponent : GObject
         }
 
         _boundsChanged = true;
+        // 刷新原生滚动状态会立即触发布局，批量更新期间由列表在结束时统一处理。
+        if (this is GList { SuppressAutoEnsureBounds: true }) return;
         if (_scrollPane != null && NativeObject != null && !UnderConstruct && BuildingDisplayList == 0)
         {
             Render.SCERenderContext.Instance.RefreshComponentScrollState(this);
@@ -366,6 +378,8 @@ public class GComponent : GObject
         if (oldIndex < index) index--;
         _children.RemoveAt(oldIndex);
         _children.Insert(index, child);
+        if (NativeObject != null && oldIndex != index)
+            Render.SCERenderContext.Instance.SyncNativeChildOrder(this);
     }
 
     public override void ConstructFromResource()
@@ -518,6 +532,13 @@ public class GComponent : GObject
 
         ConstructFromXML(new XML());
         
+        LogComponentParsed();
+    }
+
+    // 列表构造大量组件时，默认不逐项拼接和写入诊断日志。
+    [System.Diagnostics.Conditional("FGUI_TRACE_COMPONENTS")]
+    private void LogComponentParsed()
+    {
         Game.Logger.LogInformation($"[FGUI] Component parsed: {Name ?? PackageItem?.Name}, Size: {_width}x{_height}, Children: {_children.Count}, Controllers: {_controllers.Count}");
     }
 

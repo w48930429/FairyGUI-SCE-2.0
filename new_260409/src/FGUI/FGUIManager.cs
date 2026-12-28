@@ -383,24 +383,23 @@ public static class UIRuntime
     internal static void UnregisterFullScreenRoot(FGUIRoot root)
     {
         _fullScreenRoots.Remove(root);
-
-        List<GObject>? hostedContent = null;
-        foreach (var pair in _fullScreenRootByContent)
+        var content = root.Content;
+        if (content != null && _fullScreenRootByContent.TryGetValue(content, out var owner)
+            && ReferenceEquals(owner, root))
         {
-            if (ReferenceEquals(pair.Value, root))
-            {
-                hostedContent ??= [];
-                hostedContent.Add(pair.Key);
-            }
+            _fullScreenRootByContent.Remove(content);
         }
+    }
 
-        if (hostedContent != null)
-        {
-            foreach (var content in hostedContent)
-            {
-                _fullScreenRootByContent.Remove(content);
-            }
-        }
+    internal static void UnregisterDisposedObject(GObject obj)
+    {
+        // 直接 Dispose 不经过 RemoveFromRoot，也必须移除静态强引用。
+        _sceStageObjects.Remove(obj);
+        if (obj is not GComponent || !_fullScreenRootByContent.Remove(obj, out var root)) return;
+
+        root.ForgetContent(obj);
+        // 只回收空的包装根，仍有其他挂载内容时保留它们。
+        if (root.NumChildren == 0) root.Dispose();
     }
 
     private static void EnsureScreenSizeListener()

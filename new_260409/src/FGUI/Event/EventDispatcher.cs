@@ -34,6 +34,7 @@ public delegate void EventCallback(EventContext context);
 public class EventListener
 {
     private readonly List<EventCallback> _callbacks = new();
+    private EventCallback[]? _snapshot;
     private readonly Action? _onFirstCallbackAdded;
 
     public EventListener(Action? onFirstCallbackAdded = null)
@@ -47,6 +48,7 @@ public class EventListener
         if (!_callbacks.Contains(callback))
         {
             _callbacks.Add(callback);
+            _snapshot = null;
         }
 
         if (wasEmpty && _callbacks.Count > 0)
@@ -55,12 +57,23 @@ public class EventListener
         }
     }
 
-    public void Remove(EventCallback callback) => _callbacks.Remove(callback);
-    public void Clear() => _callbacks.Clear();
+    public void Remove(EventCallback callback)
+    {
+        if (_callbacks.Remove(callback))
+            _snapshot = null;
+    }
+
+    public void Clear()
+    {
+        _callbacks.Clear();
+        _snapshot = null;
+    }
 
     public void Call(EventContext context)
     {
-        foreach (var callback in _callbacks.ToArray())
+        // 当前派发保留原顺序；回调增删订阅后，嵌套派发读取新快照。
+        var snapshot = _snapshot ??= _callbacks.ToArray();
+        foreach (var callback in snapshot)
             callback(context);
     }
 
@@ -73,12 +86,7 @@ public class EventDispatcher
 
     public void AddEventListener(string type, EventCallback callback)
     {
-        if (!_listeners.TryGetValue(type, out var listener))
-        {
-            listener = CreateListener(type);
-            _listeners[type] = listener;
-        }
-        listener.Add(callback);
+        GetOrCreateListener(type).Add(callback);
     }
 
     public void RemoveEventListener(string type, EventCallback callback)
@@ -97,6 +105,8 @@ public class EventDispatcher
     {
         if (!_listeners.TryGetValue(type, out var listener))
             return false;
+        if (listener.IsEmpty)
+            return true;
         var context = new EventContext { Sender = this, Type = type, Data = data };
         listener.Call(context);
         return !context.DefaultPrevented;

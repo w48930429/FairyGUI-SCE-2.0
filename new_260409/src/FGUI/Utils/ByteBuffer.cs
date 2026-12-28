@@ -103,19 +103,8 @@ public class ByteBuffer
 
     public uint ReadUint() => (uint)ReadInt();
 
-    public float ReadFloat()
-    {
-        int startIndex = _offset + _pointer;
-        _pointer += 4;
-        byte[] temp = new byte[4];
-        if (LittleEndian == BitConverter.IsLittleEndian)
-            return BitConverter.ToSingle(_data, startIndex);
-        temp[3] = _data[startIndex];
-        temp[2] = _data[startIndex + 1];
-        temp[1] = _data[startIndex + 2];
-        temp[0] = _data[startIndex + 3];
-        return BitConverter.ToSingle(temp, 0);
-    }
+    // 整数读取已处理字节序，直接按位解释，无需为每个数值创建临时数组。
+    public float ReadFloat() => BitConverter.Int32BitsToSingle(ReadInt());
 
     public long ReadLong()
     {
@@ -135,17 +124,7 @@ public class ByteBuffer
         }
     }
 
-    public double ReadDouble()
-    {
-        int startIndex = _offset + _pointer;
-        _pointer += 8;
-        if (LittleEndian == BitConverter.IsLittleEndian)
-            return BitConverter.ToDouble(_data, startIndex);
-        byte[] temp = new byte[8];
-        for (int i = 0; i < 8; i++)
-            temp[7 - i] = _data[startIndex + i];
-        return BitConverter.ToDouble(temp, 0);
-    }
+    public double ReadDouble() => BitConverter.Int64BitsToDouble(ReadLong());
 
     public string ReadString()
     {
@@ -173,7 +152,7 @@ public class ByteBuffer
             if (!_readSInvalidFFFFLogged)
             {
                 _readSInvalidFFFFLogged = true;
-                Game.Logger.LogWarning("[FGUI][ByteBuffer] ReadS got index=65535(0xFFFF), treat as null.");
+                WarnInvalidStringIndex();
             }
             return null;
         }
@@ -191,6 +170,9 @@ public class ByteBuffer
             ret[i] = ReadS();
         return ret;
     }
+
+    private static void WarnInvalidStringIndex() =>
+        Game.Logger.LogWarning("[FGUI][ByteBuffer] ReadS got index=65535(0xFFFF), treat as null.");
 
     public void WriteS(string value)
     {

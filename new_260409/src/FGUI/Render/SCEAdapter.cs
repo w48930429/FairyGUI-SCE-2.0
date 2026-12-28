@@ -40,6 +40,7 @@ public class SCEAdapter : ISCEAdapter
     private readonly Dictionary<object, PointF> _controlPositions = new();
     // 过界平移上次实际写入的偏移，用于跳过界内滚动(dx=dy=0)每帧的冗余原生 Position 写入。
     private readonly Dictionary<object, PointF> _overscrollLastApplied = new();
+    private readonly Dictionary<PanelScrollable, float> _initialScrollRequests = new();
     // Base rectangles for panel-subtree fallback scaling (button downEffect=scale).
     private readonly Dictionary<object, RectangleF> _fallbackScaleBaseRects = new();
     private readonly HashSet<object> _fallbackScaleActiveRoots = new();
@@ -59,7 +60,7 @@ public class SCEAdapter : ISCEAdapter
     private static readonly Type? ProgressControlType = typeof(Control).Assembly.GetType("GameUI.Control.Primitive.Progress");
     private static readonly ConstructorInfo? ProgressControlCtor = ResolveProgressControlConstructor();
     // Keep hierarchy tracking in adapter as last-line idempotency protection.
-    private readonly Dictionary<object, object> _attachedParentByChild = new();
+    private readonly NativeHierarchy _hierarchy = new();
     private int _hierarchyDiagLogCount;
     private const int HierarchyDiagLogLimit = 24;
     private int _invalidDrawDiagLogCount;
@@ -91,7 +92,8 @@ public class SCEAdapter : ISCEAdapter
         PlainImage,
         AtlasRegion,
         AtlasSliced,
-        FilledEllipse
+        FilledEllipse,
+        BitmapText
     }
 
     private sealed class AtlasSlicedRenderState
@@ -105,11 +107,24 @@ public class SCEAdapter : ISCEAdapter
         public float FallbackHeight { get; set; } = MinNativeSize;
     }
     
+    private readonly record struct BitmapTextRun(string Text, IReadOnlyDictionary<char, RectangleF> Glyphs, float Scale);
+
     private sealed class CanvasImageRenderState
     {
+        private CanvasRenderMode _renderMode;
+        public EventHandler? Handler { get; set; }
+        public BitmapTextRun? BitmapText { get; set; }
         public string ResolvedPath { get; set; } = string.Empty;
         public Image? CurrentImage { get; set; }
-        public CanvasRenderMode RenderMode { get; set; } = CanvasRenderMode.PlainImage;
+        public CanvasRenderMode RenderMode
+        {
+            get => _renderMode;
+            set
+            {
+                if (value != CanvasRenderMode.BitmapText) BitmapText = null;
+                _renderMode = value;
+            }
+        }
         public RectangleF SourceRegion { get; set; } = RectangleF.Empty;
         public bool Rotated { get; set; }
         public AtlasSlicedRenderState? AtlasSliced { get; set; }
@@ -202,6 +217,7 @@ public class SCEAdapter : ISCEAdapter
         panel.ScrollEnabled = true;
         panel.ScrollOrientation = Orientation.Vertical;
         panel.ScrollBarValue = 0f;
+        _initialScrollRequests[panel] = 0f;
         return panel;
     }
 
@@ -256,6 +272,8 @@ public class SCEAdapter : ISCEAdapter
             c.Size(safeWidth, safeHeight);
             TrackControlSize(control, safeWidth, safeHeight);
             _baseControlSizes[control] = new SizeF(safeWidth, safeHeight);
+            if (_fallbackScaleBaseRects.TryGetValue(control, out var rect))
+                _fallbackScaleBaseRects[control] = new RectangleF(rect.Location, new SizeF(safeWidth, safeHeight));
         }
     }
 
@@ -372,7 +390,7 @@ public class SCEAdapter : ISCEAdapter
 
         c.Position(targetX, targetY);
         c.Size(targetWidth, targetHeight);
-        TrackControlSize(control, targetWidth, targetHeight);
+        if (c is not Panel) TrackControlSize(control, targetWidth, targetHeight);
         LogScaleRoute(c, scaleX, scaleY, "fallback-center-offset");
     }
 
@@ -394,11 +412,15 @@ public class SCEAdapter : ISCEAdapter
             return true;
         }
 
-        var nodes = CollectSubtreeNodes(rootControl);
-        if (nodes.Count == 0)
+        // 叶节点直接使用调用处的居中缩放，避免创建子树列表或沿用旧坐标。
+        if (!_hierarchy.HasChildren(rootControl))
         {
+            if (isIdentity) _fallbackScaleActiveRoots.Remove(rootControl);
+            else _fallbackScaleActiveRoots.Add(rootControl);
             return false;
         }
+
+        var nodes = _hierarchy.CollectSubtree(rootControl);
 
         if (isIdentity)
         {
@@ -465,29 +487,6 @@ public class SCEAdapter : ISCEAdapter
 
         _fallbackScaleActiveRoots.Add(rootControl);
         return true;
-    }
-
-    private List<object> CollectSubtreeNodes(object rootControl)
-    {
-        var nodes = new List<object> { rootControl };
-        for (var i = 0; i < nodes.Count; i++)
-        {
-            var parent = nodes[i];
-            foreach (var pair in _attachedParentByChild)
-            {
-                if (!ReferenceEquals(pair.Value, parent))
-                {
-                    continue;
-                }
-
-                if (!nodes.Contains(pair.Key))
-                {
-                    nodes.Add(pair.Key);
-                }
-            }
-        }
-
-        return nodes;
     }
 
     private void SnapshotSubtreeBaseRects(List<object> nodes)
@@ -901,8 +900,11 @@ public class SCEAdapter : ISCEAdapter
 
     public void DrawBmFontText(object control, string atlasPath, string text, IReadOnlyDictionary<char, RectangleF> charRects, float scaleFactor)
     {
-        if (control is not Canvas canvas || string.IsNullOrEmpty(atlasPath) || string.IsNullOrEmpty(text))
+        if (control is not Canvas canvas) return;
+        if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(atlasPath))
         {
+            if (_canvasImageStates.TryGetValue(canvas, out var previous) && previous.RenderMode == CanvasRenderMode.BitmapText)
+                ClearCanvasRenderState(canvas);
             return;
         }
 
@@ -912,38 +914,31 @@ public class SCEAdapter : ISCEAdapter
             return;
         }
 
-        // Clear any existing render state to avoid double-render
-        if (_canvasImageStates.TryGetValue(canvas, out var existingState))
-        {
-            existingState.RenderMode = CanvasRenderMode.PlainImage;
-            existingState.CurrentImage = null;
-        }
+        // 每个 Canvas 只有一个渲染回调；刷新文字时只替换当前字形数据。
+        var state = EnsureCanvasImageState(canvas);
+        state.RenderMode = CanvasRenderMode.BitmapText;
+        state.ResolvedPath = resolvedImagePath;
+        state.CurrentImage = image;
+        state.AtlasSliced = null;
+        state.BitmapText = new BitmapTextRun(text, charRects, scaleFactor);
+    }
 
-        canvas.OnRender += (sender, e) =>
+    private static void DrawBitmapText(Canvas canvas, Image image, BitmapTextRun run)
+    {
+        float cursorX = 0f;
+        foreach (var ch in run.Text)
         {
-            canvas.ResetState();
-            float cursorX = 0f;
-            foreach (var ch in text)
+            if (!run.Glyphs.TryGetValue(ch, out var srcRect)) continue;
+            var sw = srcRect.Width * run.Scale;
+            var sh = srcRect.Height * run.Scale;
+            if (sw >= MinCanvasDrawSize && sh >= MinCanvasDrawSize)
             {
-                if (!charRects.TryGetValue(ch, out var srcRect))
-                {
-                    continue;
-                }
-
-                var sw = srcRect.Width * scaleFactor;
-                var sh = srcRect.Height * scaleFactor;
-                if (sw < MinCanvasDrawSize || sh < MinCanvasDrawSize)
-                {
-                    cursorX += srcRect.Width * scaleFactor;
-                    continue;
-                }
-
                 canvas.DrawImage(image,
                     srcRect.X, srcRect.Y, srcRect.Width, srcRect.Height,
                     cursorX, 0f, sw, sh);
-                cursorX += sw;
             }
-        };
+            cursorX += sw;
+        }
     }
 
     /// <summary>
@@ -1276,6 +1271,15 @@ public class SCEAdapter : ISCEAdapter
         var clamped = float.IsNaN(value) || float.IsInfinity(value) ? 0f : Math.Clamp(value, 0f, 1f);
         if (control is PanelScrollable panelScrollable)
         {
+            // 首次布局完成之前原生滚动范围为零，只记录最后一次请求。
+            if (_initialScrollRequests.ContainsKey(panelScrollable))
+            {
+                var size = panelScrollable.ActualSizePx;
+                if (size.Width > 0 && size.Height > 0)
+                    _initialScrollRequests.Remove(panelScrollable);
+                else
+                    _initialScrollRequests[panelScrollable] = clamped;
+            }
             panelScrollable.ScrollBarValue = clamped;
             return;
         }
@@ -1300,6 +1304,12 @@ public class SCEAdapter : ISCEAdapter
             var value = float.IsNaN(args.ScrollValue) || float.IsInfinity(args.ScrollValue)
                 ? 0f
                 : Math.Clamp(args.ScrollValue, 0f, 1f);
+            // SCE 在首帧末可能回读 0。仅修正首次布局前的请求，不拦截后续用户滚回顶部。
+            if (_initialScrollRequests.Remove(panelScrollable, out var requested) && requested > 0 && value == 0)
+            {
+                panelScrollable.ScrollBarValue = requested;
+                return;
+            }
             handler(value);
         };
     }
@@ -1331,6 +1341,8 @@ public class SCEAdapter : ISCEAdapter
     private void TrackControlPosition(object control, float x, float y)
     {
         _controlPositions[control] = new PointF(x, y);
+        if (_fallbackScaleBaseRects.TryGetValue(control, out var rect))
+            _fallbackScaleBaseRects[control] = new RectangleF(new PointF(x, y), rect.Size);
     }
 
     private void TrackControlSize(object control, float width, float height)
@@ -1352,11 +1364,15 @@ public class SCEAdapter : ISCEAdapter
 
         var state = new CanvasImageRenderState();
         _canvasImageStates[canvas] = state;
-        canvas.OnRender += (sender, e) =>
+        state.Handler = (sender, e) =>
         {
             canvas.ResetState();
             switch (state.RenderMode)
             {
+                case CanvasRenderMode.BitmapText:
+                    if (state.CurrentImage is { } image && state.BitmapText is { } run)
+                        DrawBitmapText(canvas, image, run);
+                    break;
                 case CanvasRenderMode.FilledEllipse:
                     DrawFilledEllipse(canvas, state);
                     break;
@@ -1386,6 +1402,7 @@ public class SCEAdapter : ISCEAdapter
                     break;
             }
         };
+        canvas.OnRender += state.Handler;
         return state;
     }
 
@@ -2447,7 +2464,8 @@ public class SCEAdapter : ISCEAdapter
     {
         if (parent is Control p && child is Control c)
         {
-            if (_attachedParentByChild.TryGetValue(child, out var existingParent))
+            var existingParent = _hierarchy.ParentOf(child);
+            if (existingParent != null)
             {
                 if (ReferenceEquals(existingParent, parent))
                 {
@@ -2457,6 +2475,7 @@ public class SCEAdapter : ISCEAdapter
                 }
 
                 c.RemoveFromParent();
+                _hierarchy.Detach(child);
                 LogHierarchyDiag("[FGUI][DIAG] adapter reparent child={ChildHash} from={FromHash} to={ToHash}",
                     child.GetHashCode(), existingParent.GetHashCode(), parent.GetHashCode());
             }
@@ -2473,7 +2492,7 @@ public class SCEAdapter : ISCEAdapter
                 c.Size(trackedSize.Width, trackedSize.Height);
             }
 
-            _attachedParentByChild[child] = parent;
+            _hierarchy.Attach(parent, child);
         }
     }
 
@@ -2481,15 +2500,15 @@ public class SCEAdapter : ISCEAdapter
     {
         if (child is Control c)
         {
-            if (_attachedParentByChild.TryGetValue(child, out var existingParent) &&
-                !ReferenceEquals(existingParent, parent))
+            var existingParent = _hierarchy.ParentOf(child);
+            if (existingParent != null && !ReferenceEquals(existingParent, parent))
             {
                 LogHierarchyDiag("[FGUI][DIAG] adapter RemoveChild mismatch child={ChildHash} trackedParent={TrackedHash} requestParent={RequestHash}",
                     child.GetHashCode(), existingParent.GetHashCode(), parent.GetHashCode());
             }
 
             c.RemoveFromParent();
-            _attachedParentByChild.Remove(child);
+            _hierarchy.Detach(child);
         }
     }
 
@@ -2544,7 +2563,8 @@ public class SCEAdapter : ISCEAdapter
         if (control is Control c)
         {
             c.RemoveFromParent();
-            ClearHierarchyTracking(control, clearChildren: false);
+            _hierarchy.Detach(control);
+            ClearLayoutTracking(control);
         }
     }
 
@@ -3048,23 +3068,31 @@ public class SCEAdapter : ISCEAdapter
         _longPressHandlers.Remove(control);
         _pointerMoveHandlers.Remove(control);
         _capturedPointers.Remove(control);
-        _controlSizes.Remove(control);
-        _baseControlSizes.Remove(control);
-        _controlPositions.Remove(control);
-        _fallbackScaleBaseRects.Remove(control);
-        _fallbackScaleActiveRoots.Remove(control);
-        if (control is Canvas canvas)
+        _requestedControlSizes.Remove(control);
+        _controlVisibleStates.Remove(control);
+        _controlAlphaStates.Remove(control);
+        if (control is PanelScrollable scrollable)
+            _initialScrollRequests.Remove(scrollable);
+        if (control is Canvas canvas && _canvasImageStates.Remove(canvas, out var state) && !canvas.IsDisposed)
         {
-            _canvasImageStates.Remove(canvas);
+            canvas.OnRender -= state.Handler;
         }
         if (control is VirtualizingPanel vp)
         {
             _virtualizingPanelStates.Remove(vp);
         }
-        ClearHierarchyTracking(control, clearChildren: true);
-        
-        if (control is Control c)
-            c.RemoveFromParent();
+        _hierarchy.Detach(control);
+        ClearLayoutTracking(control);
+        var children = _hierarchy.DetachChildren(control);
+        if (children != null)
+        {
+            foreach (var child in children)
+                ClearLayoutTracking(child);
+        }
+
+        // 临时移除和对象池复用走 RemoveFromParent；永久释放必须销毁原生句柄和事件。
+        if (control is Control c && !c.IsDisposed)
+            c.Destroy();
     }
 
     private static PointerButtons BuildPrimaryCaptureButtons()
@@ -3099,45 +3127,14 @@ public class SCEAdapter : ISCEAdapter
         return new SizeF(size.Width, size.Height);
     }
 
-    private void ClearHierarchyTracking(object control, bool clearChildren)
+    private void ClearLayoutTracking(object control)
     {
-        _attachedParentByChild.Remove(control);
+        _overscrollLastApplied.Remove(control);
         _controlSizes.Remove(control);
         _baseControlSizes.Remove(control);
         _controlPositions.Remove(control);
         _fallbackScaleBaseRects.Remove(control);
         _fallbackScaleActiveRoots.Remove(control);
-        if (!clearChildren || _attachedParentByChild.Count == 0)
-        {
-            return;
-        }
-
-        List<object>? danglingChildren = null;
-        foreach (var pair in _attachedParentByChild)
-        {
-            if (!ReferenceEquals(pair.Value, control))
-            {
-                continue;
-            }
-
-            danglingChildren ??= [];
-            danglingChildren.Add(pair.Key);
-        }
-
-        if (danglingChildren == null)
-        {
-            return;
-        }
-
-        foreach (var child in danglingChildren)
-        {
-            _attachedParentByChild.Remove(child);
-            _controlSizes.Remove(child);
-            _baseControlSizes.Remove(child);
-            _controlPositions.Remove(child);
-            _fallbackScaleBaseRects.Remove(child);
-            _fallbackScaleActiveRoots.Remove(child);
-        }
     }
 
     private void LogHierarchyDiag(string template, params object[] args)

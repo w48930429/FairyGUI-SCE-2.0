@@ -11,3 +11,5 @@ new_260409/src/obj/
 **/obj/
 *.user
 *.suo
+__pycache__/
+/_scatter_gap.txt
